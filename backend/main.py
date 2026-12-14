@@ -210,6 +210,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # El frontend descarga los informes con fetch y necesita leer el nombre del archivo.
+    expose_headers=["Content-Disposition"],
 )
 
 

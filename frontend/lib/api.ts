@@ -82,3 +82,54 @@ export function getAnalysisReportDocxUrl(analysisId: string): string {
 export function getAnalysisReportPdfUrl(analysisId: string): string {
   return `${API_BASE}/api/analyze/${analysisId}/report/pdf`
 }
+
+function filenameFromDisposition(header: string | null): string | null {
+  if (!header) return null
+  const utf8 = header.match(/filename\*=UTF-8''([^;]+)/i)
+  if (utf8) {
+    try {
+      return decodeURIComponent(utf8[1].trim())
+    } catch {
+      /* usa el nombre simple */
+    }
+  }
+  const plain = header.match(/filename="?([^";]+)"?/i)
+  return plain ? plain[1].trim() : null
+}
+
+/**
+ * Descarga el informe en la misma página (sin abrir pestañas, que los bloqueadores de
+ * ventanas emergentes pueden impedir). Espera hasta 3 minutos: el servidor gratuito puede
+ * tardar en despertar y en generar informes de textos largos.
+ */
+export async function downloadAnalysisReport(analysisId: string, format: "pdf" | "docx"): Promise<void> {
+  const url = format === "pdf" ? getAnalysisReportPdfUrl(analysisId) : getAnalysisReportDocxUrl(analysisId)
+
+  let res: Response
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(180000) })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      throw new Error("El servidor tardó demasiado en generar el informe. Vuelve a intentarlo en un momento.")
+    }
+    throw new Error("No se pudo conectar con el servidor para descargar el informe.")
+  }
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(`No se pudo generar el informe: ${err.detail || `HTTP ${res.status}`}`)
+  }
+
+  const blob = await res.blob()
+  const filename =
+    filenameFromDisposition(res.headers.get("Content-Disposition")) || `informe_${analysisId}.${format}`
+
+  const objectUrl = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = objectUrl
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60000)
+}

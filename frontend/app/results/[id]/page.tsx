@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback, memo } from "react"
 import { useParams, useRouter } from "next/navigation"
-import { getAnalysis, getAnalysisReportDocxUrl, getAnalysisReportPdfUrl } from "@/lib/api"
+import { downloadAnalysisReport, getAnalysis } from "@/lib/api"
 import { ResultsDashboard } from "@/components/ResultsDashboard"
 import { CardSkeleton, StatsSkeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
@@ -157,6 +157,22 @@ export default function ResultsPage() {
   const [result, setResult] = useState<AnalysisResult | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [downloading, setDownloading] = useState<"pdf" | "docx" | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
+
+  const handleDownload = useCallback(async (format: "pdf" | "docx") => {
+    const id = params.id as string
+    if (!id) return
+    setDownloading(format)
+    setDownloadError(null)
+    try {
+      await downloadAnalysisReport(id, format)
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : "No se pudo descargar el informe.")
+    } finally {
+      setDownloading(null)
+    }
+  }, [params.id])
 
   const fetchResults = useCallback(async (id: string): Promise<AnalysisResult | null> => {
     try {
@@ -212,23 +228,31 @@ export default function ResultsPage() {
         </div>
         <div className="flex items-center gap-3">
           <Button
-            onClick={() => window.open(getAnalysisReportPdfUrl(result.id), "_blank", "noopener,noreferrer")}
-            disabled={result.status !== "completed"}
+            onClick={() => handleDownload("pdf")}
+            loading={downloading === "pdf"}
+            disabled={result.status !== "completed" || downloading !== null}
           >
-            Descargar informe PDF
+            {downloading === "pdf" ? "Generando PDF..." : "Descargar informe PDF"}
           </Button>
           <Button
             variant="secondary"
-            onClick={() => window.open(getAnalysisReportDocxUrl(result.id), "_blank", "noopener,noreferrer")}
-            disabled={result.status !== "completed"}
+            onClick={() => handleDownload("docx")}
+            loading={downloading === "docx"}
+            disabled={result.status !== "completed" || downloading !== null}
           >
-            Descargar informe DOCX
+            {downloading === "docx" ? "Generando DOCX..." : "Descargar informe DOCX"}
           </Button>
           <Button variant="secondary" onClick={() => router.push("/analyze")}>
             Nuevo análisis
           </Button>
         </div>
       </div>
+
+      {downloadError && (
+        <div className="mb-6 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          {downloadError}
+        </div>
+      )}
 
       {(result.status === "processing" || result.status === "pending") && (
         <ProcessingView progress={result.progress || 0} />
