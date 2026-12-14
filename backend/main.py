@@ -237,6 +237,13 @@ async def health():
     return {"status": "ok", "timestamp": datetime.utcnow().isoformat(), "database": engine.dialect.name}
 
 
+@app.get("/api/queue")
+async def queue_status(analysis_id: str | None = None):
+    """Cola de análisis con tiempos estimados. Sale de memoria (sin consultar la base de
+    datos) y no incluye títulos ni textos. Con analysis_id se marca cuál es el del usuario."""
+    return analysis_runner.queue_details(analysis_id)
+
+
 _DIAG_TTL = 60.0
 _diag_cache: dict = {"at": 0.0, "report": None}
 _diag_lock = asyncio.Lock()

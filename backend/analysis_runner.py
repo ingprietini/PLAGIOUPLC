@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 LIVE: dict[str, dict] = {}
 TASKS: dict[str, asyncio.Task] = {}
 _LOG_SIZE = 12
+_STEP_HEARTBEAT_S = 5  # cada cuánto avisa un paso largo que sigue en marcha
 
 _WAITING: list[str] = []   # análisis en cola, por orden de llegada
 _RUNNING: set[str] = set()  # análisis con turno de ejecución
@@ -45,6 +46,94 @@ def _slots() -> asyncio.Semaphore:
 
 def queue_info() -> dict:
     return {"running": len(_RUNNING), "waiting": len(_WAITING), "max_concurrent": max(1, MAX_CONCURRENT_ANALYSES)}
+
+
+# --------------------------------------------------------------------------- estimación de espera
+# Duración real de los últimos análisis (palabras, segundos de ejecución) para estimar tiempos.
+_DURATIONS: deque = deque(maxlen=30)
+_AUX_TASKS: set = set()
+_BASE_SECONDS = 30.0             # costo fijo aproximado de un análisis
+_DEFAULT_SECONDS_PER_WORD = 0.025  # medido en el plan gratuito de Render (~7 min para 17 000 palabras)
+
+
+def _seconds_per_word() -> float:
+    rates = sorted(max(0.0, secs - _BASE_SECONDS) / max(words, 1) for words, secs in _DURATIONS if words > 0)
+    if not rates:
+        return _DEFAULT_SECONDS_PER_WORD
+    # Mediana: un análisis atípico no distorsiona la estimación. Con un piso razonable para que
+    # análisis cortos (que casi solo usan el índice local) no hagan prometer tiempos irreales.
+    return max(0.005, rates[len(rates) // 2])
+
+
+def _expected_seconds(word_count: int) -> float:
+    return _BASE_SECONDS + _seconds_per_word() * max(word_count, 0)
+
+
+def _remaining_seconds(state: dict) -> float:
+    expected = _expected_seconds(state.get("word_count") or 0)
+    elapsed = time.time() - (state.get("run_started") or time.time())
+    progress = state.get("progress") or 0
+    if progress >= 15:
+        # Con avance suficiente, el ritmo real de este análisis es mejor estimador.
+        by_progress = elapsed * (100 - progress) / progress
+        return max(10.0, (by_progress + max(expected - elapsed, 0)) / 2)
+    return max(10.0, expected - elapsed)
+
+
+def queue_details(mine: str | None = None) -> dict:
+    """Estado de la cola sin datos privados (sin títulos ni textos): solo tamaño y avance."""
+    max_concurrent = max(1, MAX_CONCURRENT_ANALYSES)
+    items = []
+    slot_free_at: list[float] = []
+    for aid in sorted(_RUNNING, key=lambda a: (LIVE.get(a) or {}).get("run_started") or 0):
+        state = LIVE.get(aid) or {}
+        remaining = _remaining_seconds(state)
+        slot_free_at.append(remaining)
+        items.append({
+            "status": "running",
+            "word_count": state.get("word_count") or 0,
+            "progress": state.get("progress") or 0,
+            "elapsed_seconds": int(time.time() - (state.get("run_started") or time.time())),
+            "remaining_seconds": int(remaining),
+            "mine": aid == mine,
+        })
+    slot_free_at += [0.0] * max(0, max_concurrent - len(slot_free_at))
+    for position, aid in enumerate(list(_WAITING), start=1):
+        state = LIVE.get(aid) or {}
+        slot_free_at.sort()
+        starts_in = slot_free_at[0]
+        duration = _expected_seconds(state.get("word_count") or 0)
+        slot_free_at[0] = starts_in + duration
+        items.append({
+            "status": "waiting",
+            "position": position,
+            "word_count": state.get("word_count") or 0,
+            "starts_in_seconds": int(starts_in),
+            "remaining_seconds": int(starts_in + duration),
+            "mine": aid == mine,
+        })
+    slot_free_at.sort()
+    return {
+        "running": len(_RUNNING),
+        "waiting": len(_WAITING),
+        "max_concurrent": max_concurrent,
+        "estimated_wait_seconds": int(slot_free_at[0]) if slot_free_at else 0,
+        "seconds_per_1000_words": round(_seconds_per_word() * 1000, 1),
+        "items": items,
+    }
+
+
+def _word_count_of(analysis_id: str) -> int:
+    with SessionLocal() as db:
+        analysis = db.get(Analysis, analysis_id)
+        return (analysis.word_count or 0) if analysis else 0
+
+
+async def _fill_word_count(analysis_id: str, state: dict) -> None:
+    try:
+        state["word_count"] = await traffic.run_in("db", _word_count_of, analysis_id)
+    except Exception:
+        pass
 
 
 def _state(analysis_id: str) -> dict:
@@ -235,14 +324,22 @@ async def _wait_turn(analysis_id: str) -> None:
 
 async def _run(analysis_id: str) -> None:
     state = _state(analysis_id)
+    if not state.get("word_count"):
+        # En paralelo: esperar esta consulta antes de entrar a la cola alteraría el orden de llegada.
+        task = asyncio.ensure_future(_fill_word_count(analysis_id, state))
+        _AUX_TASKS.add(task)  # referencia fuerte: asyncio no garantiza conservar tareas sueltas
+        task.add_done_callback(_AUX_TASKS.discard)
     try:
         await _wait_turn(analysis_id)
     except BaseException:
         TASKS.pop(analysis_id, None)
         raise
     _RUNNING.add(analysis_id)
+    state["run_started"] = time.time()
     try:
         await _execute(analysis_id, state)
+        if state.get("status") == "completed":
+            _DURATIONS.append((state.get("word_count") or 0, time.time() - state["run_started"]))
     finally:
         _RUNNING.discard(analysis_id)
         _slots().release()
@@ -270,19 +367,30 @@ async def _execute(analysis_id: str, state: dict) -> None:
     async def progress(pct: int, message: str, activity: dict | None = None) -> None:
         await emit(analysis_id, pct, message, activity)
 
+    async def step(pct: int, message: str, fn, *args):
+        """Ejecuta un paso pesado en un hilo y avisa cada pocos segundos que sigue en marcha,
+        para que la pantalla no parezca detenida en el servidor gratuito (CPU lenta)."""
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        started = time.monotonic()
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_STEP_HEARTBEAT_S)
+            if done:
+                return task.result()
+            await progress(pct, f"{message} (lleva {int(time.monotonic() - started)} s)")
+
     try:
         text, word_count, title = await traffic.run_in("db", _load_for_run, analysis_id)
 
         await progress(3, "Analizando legibilidad del texto...", {"stage": "readability", "log": "Legibilidad del texto"})
-        readability = await asyncio.to_thread(analyze_readability, text)
+        readability = await step(3, "Analizando legibilidad del texto...", analyze_readability, text)
 
         await progress(6, "Detectando texto generado por IA...", {"stage": "ai", "log": "Detección de IA"})
-        ai_detection = await asyncio.to_thread(detect_ai_text, text)
+        ai_detection = await step(6, "Detectando texto generado por IA...", detect_ai_text, text)
 
         report = await run_plagiarism_check(text, progress=progress, analysis_id=analysis_id)
 
         await progress(75, "Generando sugerencias de mejora...", {"stage": "suggestions", "log": "Sugerencias de mejora"})
-        suggestions = await asyncio.to_thread(get_improvement_suggestions, text)
+        suggestions = await step(75, "Generando sugerencias de mejora...", get_improvement_suggestions, text)
 
         await progress(88, "Guardando resultados...", {"stage": "saving", "log": "Guardando resultados"})
         stats = build_stats(

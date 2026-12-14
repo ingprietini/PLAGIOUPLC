@@ -1,5 +1,5 @@
 import { cache } from "react"
-import type { AnalysisResponse, AnalysisResult, LiveProgress } from "@/types"
+import type { AnalysisResponse, AnalysisResult, LiveProgress, QueueStatus } from "@/types"
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? (
   process.env.NODE_ENV === "development" ? "http://localhost:8000" : ""
@@ -66,6 +66,11 @@ export const getAnalysis = cache(async (id: string): Promise<AnalysisResult> => 
 
 export async function getAnalysisProgress(id: string): Promise<LiveProgress> {
   return apiFetch(`${API_BASE}/api/analyze/${id}/progress`, { timeoutMs: 15000 })
+}
+
+export async function getQueueStatus(mine?: string | null): Promise<QueueStatus> {
+  const query = mine ? `?analysis_id=${encodeURIComponent(mine)}` : ""
+  return apiFetch(`${API_BASE}/api/queue${query}`, { timeoutMs: 15000 })
 }
 
 export function connectWebSocket(analysisId: string): WebSocket {

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation"
 import { useState, useCallback, useRef, useEffect } from "react"
 import { TextUpload } from "@/components/TextUpload"
 import { AnalysisProgress } from "@/components/AnalysisProgress"
+import { QueueStatus } from "@/components/QueueStatus"
 import { Card, CardHeader, CardContent } from "@/components/ui/card"
 import { submitAnalysis, connectWebSocket, getAnalysisProgress } from "@/lib/api"
 import type { LiveProgress, WSMessage } from "@/types"
@@ -17,6 +18,7 @@ export default function AnalyzePage() {
   const [live, setLive] = useState<LiveProgress>(INITIAL_LIVE)
   const [connection, setConnection] = useState<"live" | "polling" | "connecting">("connecting")
   const [error, setError] = useState<string | null>(null)
+  const [currentId, setCurrentId] = useState<string | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const pollRef = useRef<number | null>(null)
   const finishedRef = useRef(false)
@@ -78,6 +80,7 @@ export default function AnalyzePage() {
     async (analysisId: string) => {
       cleanup()
       finishedRef.current = false
+      setCurrentId(analysisId)
       setIsAnalyzing(true)
       setError(null)
       setLive(INITIAL_LIVE)
@@ -178,6 +181,8 @@ export default function AnalyzePage() {
             )}
           </CardContent>
         </Card>
+
+        <QueueStatus mine={isAnalyzing ? currentId : null} />
       </div>
     </div>
   )

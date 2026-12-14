@@ -71,11 +71,41 @@ def _extra_flags(features: dict) -> list:
     return flags
 
 
+# lmscan tarda en proporción a la longitud (en el servidor gratuito, ~1 minuto con 17 000
+# palabras). Con textos largos se analiza una muestra repartida por todo el documento: el
+# resultado es prácticamente el mismo y el análisis no se queda detenido en este paso.
+AI_SCAN_MAX_WORDS = 4000
+AI_SCAN_WINDOWS = 8
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _sample_for_scan(text: str, max_words: int = AI_SCAN_MAX_WORDS, windows: int = AI_SCAN_WINDOWS) -> str:
+    if len(text.split()) <= max_words:
+        return text
+    sentences = [s for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    n = len(sentences)
+    per_window = max(1, max_words // windows)
+    parts = []
+    last_end = 0
+    for i in range(windows):
+        j = max(last_end, (i * n) // windows)
+        chunk, count = [], 0
+        while j < n and count < per_window:
+            chunk.append(sentences[j])
+            count += len(sentences[j].split())
+            j += 1
+        last_end = j
+        if chunk:
+            parts.append(" ".join(chunk))
+    return "\n\n".join(parts)
+
+
 def detect_ai_text(text: str) -> dict | None:
     try:
         from lmscan import scan
 
-        result = scan(text)
+        sample = _sample_for_scan(text)
+        result = scan(sample)
         features = asdict(result.features)
         raw_prob = result.ai_probability * 100
         boosted_prob = _boost_probability(raw_prob, features)
@@ -92,6 +122,8 @@ def detect_ai_text(text: str) -> dict | None:
             "scan_time_ms": round(result.scan_time_s * 1000, 1),
             "features": features,
             "sentence_count": result.features.sentence_count,
+            "analyzed_words": len(sample.split()),
+            "sampled": sample is not text,
             "model_attribution": [_serialize(m) for m in result.model_attribution],
         }
     except Exception:

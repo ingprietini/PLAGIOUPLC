@@ -179,3 +179,23 @@ export interface WSMessage extends Partial<Omit<LiveProgress, "status" | "progre
   suggestions_count?: number
 }
 
+
+export interface QueueItem {
+  status: "running" | "waiting"
+  word_count: number
+  progress?: number
+  position?: number
+  elapsed_seconds?: number
+  starts_in_seconds?: number
+  remaining_seconds: number
+  mine: boolean
+}
+
+export interface QueueStatus {
+  running: number
+  waiting: number
+  max_concurrent: number
+  estimated_wait_seconds: number
+  seconds_per_1000_words: number
+  items: QueueItem[]
+}
