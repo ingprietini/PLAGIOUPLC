@@ -1,6 +1,6 @@
 # AntiPlagio
 
-Detector de plagio inteligente para textos largos (hasta 100,000 palabras). Analiza similitudes, busca fuentes en web, detecta texto generado por IA, genera estadísticas de legibilidad y produce citas en formato APA/MLA/Chicago.
+Detector de plagio inteligente para textos largos (hasta 100,000 palabras). Analiza similitudes, busca fuentes en la web, en bases académicas y en repositorios de tesis de Perú y Latinoamérica, detecta texto generado por IA y genera estadísticas de legibilidad. Está preparado para muchos usuarios a la vez (ver [Búsqueda de fuentes con muchos usuarios](#búsqueda-de-fuentes-con-muchos-usuarios)).
 
 ---
 
@@ -27,9 +27,9 @@ Detector de plagio inteligente para textos largos (hasta 100,000 palabras). Anal
 | Frontend | Next.js 14 (App Router, React, TypeScript, Tailwind CSS) |
 | Backend | Python 3.14+ — FastAPI, SQLAlchemy, scikit-learn |
 | Base de datos | SQLite (desarrollo local) · Postgres (producción) |
-| Búsqueda web | DuckDuckGo (gratis, sin API key) o Google Custom Search |
+| Búsqueda de fuentes | Índice local propio · APIs con clave (Serper, Brave, Google CSE, SearXNG) · buscadores sin clave vía ddgs · OpenAlex, Crossref, Wikipedia · ALICIA y LA Referencia |
 | Detección de IA | lmscan — análisis estadístico offline (25 features, 9 LLMs) |
-| Archivos | pdfplumber (PDF), python-docx (DOCX/DOC), zipfile+xml (ODT) |
+| Archivos | pypdfium2 y pdfplumber (PDF), python-docx (DOCX/DOC), zipfile+xml (ODT) |
 
 ---
 
@@ -348,9 +348,22 @@ y el selector de la interfaz solo generan APA, MLA y Chicago.
 ```json
 {
   "status": "ok",
-  "timestamp": "2026-06-20T12:00:00"
+  "timestamp": "2026-06-20T12:00:00",
+  "database": "postgresql"
 }
 ```
+
+`database` indica qué base usa el servidor: `postgresql` o `sqlite`. Sirve para comprobar que
+`DATABASE_URL` se aplicó en Render.
+
+### `GET /api/diagnostics/search`
+
+Estado de la búsqueda de fuentes desde el servidor:
+
+- prueba directa de cada buscador y API (se repite como máximo cada 60 s);
+- proveedores en pausa por fallos y cupos diarios usados (`traffic`, `usage_today`);
+- análisis en curso y en cola (`queue`);
+- tamaño del índice local (`local_index`).
 
 ---
 
@@ -440,10 +453,8 @@ Crear `backend/.env` (opcional, todo tiene defaults). El backend lo carga al arr
 las variables ya definidas en el entorno del proceso tienen prioridad:
 
 ```
-# Motor de búsqueda (default: duckduckgo)
-SEARCH_ENGINE=google
-GOOGLE_API_KEY=tu_api_key
-GOOGLE_CSE_ID=tu_cse_id
+# Búsqueda web con clave (recomendado con muchos usuarios)
+SERPER_API_KEY=tu_clave
 
 # Base de datos: SQLite local o Postgres
 DATABASE_URL=sqlite:///./data/antiplagio.db
@@ -454,16 +465,13 @@ DATABASE_URL=sqlite:///./data/antiplagio.db
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./data/antiplagio.db` | URL de la base de datos: `sqlite:///...` o `postgres://` / `postgresql://...` |
 | `POSTGRES_URL` | — | Alternativa a `DATABASE_URL`, usada solo si esta no está definida. Es el nombre que usan algunas integraciones (Neon, Supabase) |
-| `SEARCH_ENGINE` | `duckduckgo` | Motor: `duckduckgo` o `google` |
-| `GOOGLE_API_KEY` | — | API key de Google Custom Search |
-| `GOOGLE_CSE_ID` | — | ID del motor de Google |
-| `MAX_SOURCES_TO_CHECK` | `500` | Límite superior para resultados del buscador y páginas a hidratar; la normalización limita actualmente la lista a 50 fuentes |
-| `MAX_CHUNKS_TO_SEARCH` | `50` | Máximo de fragmentos muestreados por estrategia de búsqueda |
-| `MAX_KEY_PHRASES_PER_CHUNK` | `4` | Máximo de frases clave por fragmento |
-| `MAX_RESULTS_PER_QUERY` | `5` | Resultados pedidos al buscador por consulta |
+| `SEARCH_WEB_ENGINES` | `google,yahoo,yandex,duckduckgo,bing,brave,mojeek,startpage` | Buscadores sin clave (vía ddgs), en orden rotativo |
+| `GOOGLE_API_KEY` / `GOOGLE_CSE_ID` | — | Google Custom Search (opcional) |
+| `MAX_SOURCES_TO_CHECK` | `60` | Páginas que se descargan y comparan por análisis |
+| `MAX_RESULTS_PER_QUERY` | `6` | Resultados pedidos al buscador por consulta |
 
-Todas pueden definirse en `backend/.env` o en el entorno del proceso. Google Custom
-Search requiere credenciales; DuckDuckGo es el valor predeterminado.
+Todas pueden definirse en `backend/.env` o en el entorno del proceso. Las variables de
+búsqueda con muchos usuarios están en la sección siguiente.
 
 ### Base de datos en producción (Render)
 
@@ -476,20 +484,86 @@ Render con SQLite, lo avisa en los logs.
    pooler.
 2. En Render, en el servicio del backend: **Environment → Add Environment Variable**,
    `DATABASE_URL` = esa URL.
-3. Guarda; Render vuelve a desplegar. Las tablas se crean solas al arrancar el backend;
-   no hay migraciones que correr. En los logs debe aparecer
-   `Base de datos: postgresql (host)`.
+3. Guarda con **Save, rebuild, and deploy** (o lanza **Manual Deploy**): con "Save only" el
+   servicio sigue con la configuración anterior. Las tablas se crean solas al arrancar el
+   backend; no hay migraciones que correr. En los logs debe aparecer
+   `Base de datos: postgresql (host)`, y `GET /api/health` debe responder
+   `"database": "postgresql"`.
 
 Detalles que el backend resuelve solo:
 
 - Acepta `postgres://` y `postgresql://` (driver `psycopg2-binary`).
 - Ignora los parámetros `supa` y `pgbouncer` que agregan algunas integraciones y que
   libpq no reconoce.
-- Usa una conexión por sesión (`NullPool`), compatible con poolers externos.
+- Mantiene un grupo de conexiones (`DB_POOL_SIZE`, por defecto 5) y comprueba cada una antes de
+  usarla, porque Neon suspende la base cuando no se usa. Así no abre una conexión TLS nueva por consulta.
 - Elimina los caracteres NUL (`\x00`) antes de guardar, porque Postgres los rechaza y son
   frecuentes en texto extraído de PDFs.
 
 Para probar Postgres en local, pon la URL en `backend/.env` como `DATABASE_URL`.
+
+### Búsqueda de fuentes con muchos usuarios
+
+Los buscadores sin clave (Google, Bing, Yahoo… vía ddgs) bloquean la IP de un servidor
+compartido cuando recibe muchas consultas. En Render se ve como "Consultas web respondidas:
+17/40". Por eso la búsqueda combina varios métodos y reparte la carga entre todos los análisis:
+
+1. **Índice local de fuentes** (`plagiarism/source_index.py`). Cada página, PDF o resumen
+   que la plataforma descarga queda indexado por huellas (winnowing). Cada análisis consulta
+   primero este índice; solo busca en internet las oraciones que siguen sin fuente. Cuanto
+   más se usa la plataforma, menos consultas externas hace: un texto copiado de una fuente
+   ya vista se resuelve en segundos y sin ninguna búsqueda web.
+2. **API web con clave** (`SERPER_API_KEY`, `BRAVE_API_KEY`, Google CSE o `SEARXNG_URL`).
+   Si hay una configurada, se usa primero; si responde, no se consultan los buscadores sin clave.
+3. **Buscadores sin clave**, con interruptor global. Un buscador que falla
+   `ENGINE_MAX_CONSECUTIVE_FAILS` veces seguidas se pausa para todos los análisis (2 min,
+   duplicándose hasta 30 min) y después se prueba con una sola consulta.
+4. **Frase exacta en Wikipedia** (API oficial, rápida y sin bloqueos).
+5. **Repositorios de tesis**: ALICIA (Concytec, todas las universidades peruanas) y LA
+   Referencia (Latinoamérica). Se compara el resumen y, en las más relevantes, el texto
+   completo del PDF.
+6. **PDF completos**. En páginas de repositorios y revistas (DSpace, OJS) se sigue la etiqueta
+   `citation_pdf_url` para leer el documento completo, no solo la ficha.
+
+Además, todas las peticiones pasan por `plagiarism/traffic.py`:
+
+- **Límites compartidos por proveedor**: ritmo y peticiones simultáneas. Si no hay turno en
+  `PROVIDER_MAX_WAIT` segundos, la consulta se omite en vez de acumular cola.
+- **Deduplicación**: dos análisis que piden lo mismo a la vez hacen una sola petición.
+- **Cupos diarios** para APIs de pago.
+- **Cola de análisis**: `MAX_CONCURRENT_ANALYSES` a la vez; el resto ve su posición en la cola.
+- **Limpieza periódica** de cachés e índice vencidos (`CACHE_TTL_DAYS`).
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `SERPER_API_KEY` | — | Resultados de Google vía [serper.dev](https://serper.dev). **Recomendado para uso masivo** |
+| `BRAVE_API_KEY` | — | Brave Search API |
+| `SEARXNG_URL` | — | Instancia SearXNG propia (con formato JSON activado) |
+| `OPENALEX_API_KEY` | — | Clave gratuita de OpenAlex; sin ella OpenAlex limita mucho a servidores compartidos |
+| `ENABLE_ALICIA` / `ENABLE_LAREFERENCIA` | `true` | Repositorios de tesis de Perú y Latinoamérica |
+| `MAX_REPOSITORY_QUERIES` | `8` | Consultas por repositorio y análisis |
+| `MAX_REPOSITORY_FULLTEXT` | `8` | Tesis o artículos cuyo PDF completo se descarga por análisis |
+| `MAX_WIKI_PHRASE_QUERIES` | `30` | Frases exactas buscadas en Wikipedia por análisis |
+| `FOLLOW_PDF_LINKS` | `true` | Seguir `citation_pdf_url` hasta el PDF completo |
+| `ENABLE_LOCAL_INDEX` | `true` | Índice local de fuentes |
+| `LOCAL_INDEX_MAX_CANDIDATES` | `25` | Fuentes del índice que se revisan por análisis |
+| `LOCAL_INDEX_MAX_FINGERPRINTS` | `1500` | Tope de huellas por documento (limita el tamaño de la base) |
+| `MAX_CONCURRENT_ANALYSES` | `2` | Análisis simultáneos; súbelo con más CPU y memoria |
+| `PROVIDER_LIMITS` | — | Ritmo por proveedor: `nombre=peticiones_por_segundo/simultáneas`, p. ej. `serper=10/5,web=0.3/1` |
+| `PROVIDER_MAX_WAIT` | `20` | Segundos máximos esperando turno antes de omitir una consulta |
+| `PROVIDER_DAILY_LIMITS` | — | Cupo diario por API, p. ej. `serper=2000,brave_api=60` |
+| `DB_POOL_SIZE` | `5` | Conexiones a Postgres que se mantienen abiertas |
+| `CACHE_CLEANUP_HOURS` | `12` | Horas entre limpiezas de cachés e índice vencidos |
+
+Recomendaciones para producción:
+
+- **Configura `SERPER_API_KEY`** (o `BRAVE_API_KEY`). Es la única forma de buscar en toda la
+  web de manera fiable con muchos usuarios; los buscadores sin clave quedan como respaldo.
+- Pide una **clave gratuita de OpenAlex** (`OPENALEX_API_KEY`).
+- Usa **Postgres** (`DATABASE_URL`): el índice local y las cachés se pierden con SQLite en Render.
+- El plan gratis de Render tiene 0.1 CPU y 512 MB. Con más usuarios, sube de plan y aumenta
+  `MAX_CONCURRENT_ANALYSES`.
+- `GET /api/diagnostics/search` muestra qué proveedores responden, cuáles están en pausa y la cola.
 
 ### Parámetros de detección (en `config.py`)
 
@@ -501,7 +575,6 @@ Para probar Postgres en local, pon la URL en `backend/.env` como `DATABASE_URL`.
 | `CHUNK_SIZE` | 500 | Tamaño de fragmento para búsqueda web |
 | `MAX_WORD_LIMIT` | 100000 | Límite máximo de palabras por análisis |
 | `MAX_UPLOAD_SIZE` | 50 MB | Tamaño máximo del archivo cargado |
-| `SEARCH_DELAY` | 0.5 s | Pausa entre solicitudes de búsqueda |
 
 ---
 
@@ -513,7 +586,9 @@ Para probar Postgres en local, pon la URL en `backend/.env` como `DATABASE_URL`.
 | `PendingRollbackError` | Una transacción falló y no se hizo rollback | El servidor ya maneja esto automáticamente con `db.rollback()` |
 | Los análisis o la caché desaparecen en Render | El backend usa SQLite y el disco de Render es efímero | Configura `DATABASE_URL` con Postgres (ver [Base de datos en producción](#base-de-datos-en-producción-render)) |
 | `No module named 'psycopg2'` | Dependencias del backend desactualizadas | `python -m pip install -r backend/requirements.txt` |
-| Búsqueda web lenta | DuckDuckGo puede rate-limit | Esperar unos minutos, o configurar Google Custom Search |
+| "Consultas web respondidas" baja (p. ej. 17/40) | Los buscadores sin clave bloquean la IP del servidor | Configura `SERPER_API_KEY` o `BRAVE_API_KEY`; revisa `GET /api/diagnostics/search` |
+| "Tu análisis está en cola" | Ya hay `MAX_CONCURRENT_ANALYSES` análisis en curso | Es esperado con muchos usuarios; con más CPU, sube `MAX_CONCURRENT_ANALYSES` |
+| `/api/health` responde `"database": "sqlite"` en Render | `DATABASE_URL` no se aplicó | Revisa el nombre de la variable en el servicio y vuelve a desplegar (ver [Base de datos en producción](#base-de-datos-en-producción-render)) |
 | WebSocket se cierra sin mensajes | Timeout en búsqueda web | Cada consulta tiene timeout de 15s; las que exceden se saltan |
 | `uvicorn` no encontrado | Python Scripts no está en PATH | Usar `$env:PATH = "...;$env:PATH"` o la ruta absoluta |
 | Detección de IA da falso positivo | Texto académico formal | Es esperado; la card muestra una advertencia al usuario |
@@ -533,28 +608,29 @@ PageAntiplagio/
 │   ├── components/
 │   │   ├── AiDetectionCard.tsx
 │   │   ├── AnalysisProgress.tsx
-│   │   ├── ApaFormatter.tsx
 │   │   ├── PlagiarismStats.tsx
 │   │   ├── ResultsDashboard.tsx
 │   │   ├── SourceCard.tsx
-│   │   ├── TextImprover.tsx
 │   │   ├── TextUpload.tsx
 │   │   └── ui/                  # Componentes base (Button, Card, Badge...)
 │   ├── lib/
 │   │   └── api.ts               # Cliente HTTP, WebSocket y URL de informes
 │   └── types/index.ts
 ├── backend/
-│   ├── main.py                  # FastAPI (rutas + WebSocket)
+│   ├── main.py                  # FastAPI (rutas + WebSocket + limpieza periódica)
+│   ├── analysis_runner.py       # Ejecución en segundo plano, cola y progreso en vivo
 │   ├── config.py                # Parámetros de configuración
-│   ├── models/database.py       # SQLAlchemy (Analysis, Source, Suggestion)
+│   ├── models/database.py       # SQLAlchemy (análisis, cachés, índice local, cupos)
 │   ├── parser.py                # Extracción de texto (pdf, docx, odt)
 │   ├── plagiarism/
-│   │   ├── winnowing.py         # Fingerprinting, Jaccard y segmentos coincidentes
-│   │   ├── tfidf.py             # TF-IDF + coseno + detección de idioma
-│   │   ├── search.py            # Búsqueda, extracción HTML y muestreo
-│   │   ├── source_normalizer.py # Limpieza y deduplicación de fuentes
-│   │   ├── source_metrics.py    # Calidad, penalización y confianza
-│   │   └── scoring.py           # Ranking de fuentes y estadísticas
+│   │   ├── pipeline.py          # Pasadas de búsqueda, verificación y resultado
+│   │   ├── search.py            # Proveedores de búsqueda, descarga de páginas y PDF
+│   │   ├── traffic.py           # Límites compartidos, interruptores, cupos y deduplicación
+│   │   ├── source_index.py      # Índice local de fuentes (huellas winnowing)
+│   │   ├── cache.py             # Caché de búsquedas, páginas y fuentes por texto
+│   │   ├── alignment.py         # Comparación: copia literal, paráfrasis y citas
+│   │   ├── text_utils.py        # Tokenización y normalización
+│   │   └── scoring.py           # Estadísticas
 │   ├── nlp/
 │   │   ├── readability.py       # Flesch, Coleman-Liau
 │   │   └── suggestions.py       # Sugerencias con ejemplos mejorados

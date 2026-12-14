@@ -3,12 +3,14 @@ import os
 import logging
 from datetime import datetime
 from contextlib import asynccontextmanager
-from sqlalchemy import create_engine, Column, String, Text, Float, Integer, DateTime, ForeignKey, JSON
+from sqlalchemy import (
+    BigInteger, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, create_engine, event,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 from sqlalchemy.pool import NullPool
 from sqlalchemy.types import TypeDecorator
-from config import DATABASE_URL
+from config import DATABASE_URL, DB_POOL_SIZE
 
 logger = logging.getLogger("antiplagio")
 
@@ -17,9 +19,10 @@ logger = logging.getLogger("antiplagio")
 _NON_LIBPQ_QUERY_PARAMS = ("supa", "pgbouncer")
 
 _db_url = make_url(DATABASE_URL)
-if _db_url.drivername == "postgres":
-    # Render/Heroku entregan "postgres://", SQLAlchemy necesita "postgresql://".
-    _db_url = _db_url.set(drivername="postgresql")
+if _db_url.drivername in ("postgres", "postgresql"):
+    # Render/Heroku entregan "postgres://". Además, SQLAlchemy 2.1 usa por defecto el
+    # driver psycopg (v3) para "postgresql://"; el proyecto instala psycopg2-binary.
+    _db_url = _db_url.set(drivername="postgresql+psycopg2")
 _is_sqlite = _db_url.get_backend_name() == "sqlite"
 
 if _is_sqlite:
@@ -36,14 +39,33 @@ if _is_sqlite:
 else:
     _db_url = _db_url.difference_update_query(_NON_LIBPQ_QUERY_PARAMS)
 
-# NullPool: cada sesión abre y cierra su conexión; evita conexiones colgadas y funciona
-# bien detrás de un pooler externo (Neon, Supabase).
-engine = create_engine(
-    _db_url,
-    connect_args={"check_same_thread": False} if _is_sqlite else {},
-    poolclass=NullPool,
-    echo=False,
-)
+if _is_sqlite:
+    # timeout: espera un bloqueo de escritura en vez de fallar (hay hilos escribiendo caché e índice).
+    engine = create_engine(
+        _db_url,
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=NullPool,
+        echo=False,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_wal(dbapi_conn, _record):
+        # WAL permite leer mientras otro hilo escribe.
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.close()
+else:
+    # El backend es un proceso de larga duración: se reutilizan conexiones en vez de abrir una
+    # conexión TLS nueva por consulta (con Neon eso costaba varios viajes de red cada vez).
+    # pre_ping detecta conexiones cerradas por el servidor (Neon suspende la base sin uso).
+    engine = create_engine(
+        _db_url,
+        pool_size=max(1, DB_POOL_SIZE),
+        max_overflow=max(1, DB_POOL_SIZE),
+        pool_pre_ping=True,
+        pool_recycle=300,
+        echo=False,
+    )
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 Base = declarative_base()
 
@@ -150,6 +172,42 @@ class TextSourceMemory(Base):
     text_hash = Column(String(64), primary_key=True)
     urls = Column(JSON, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class IndexDoc(Base):
+    """Documento del índice local: una página/PDF ya descargado o un análisis previo."""
+
+    __tablename__ = "index_docs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key = Column(String(64), unique=True, nullable=False)  # sha256(tipo + referencia)
+    kind = Column(String(16), nullable=False)               # "page" | "abstract" | "analysis"
+    ref = Column(SafeText, nullable=False)                  # URL o id del análisis
+    title = Column(SafeString, nullable=True)
+    content_hash = Column(String(64), nullable=False)
+    fingerprints = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class IndexFingerprint(Base):
+    """Huella (hash de 5 palabras) -> documento. La clave primaria empieza por el hash: búsqueda directa."""
+
+    __tablename__ = "index_fingerprints"
+
+    hash = Column(BigInteger, primary_key=True, autoincrement=False)
+    doc_id = Column(Integer, primary_key=True, autoincrement=False)
+
+    __table_args__ = (Index("ix_index_fingerprints_doc", "doc_id"),)
+
+
+class ProviderUsage(Base):
+    """Consultas hechas por día a cada API de pago (cupo diario compartido entre reinicios)."""
+
+    __tablename__ = "provider_usage"
+
+    provider = Column(String(32), primary_key=True)
+    day = Column(String(10), primary_key=True)  # AAAA-MM-DD (UTC)
+    count = Column(Integer, default=0, nullable=False)
 
 
 def init_db():

@@ -12,6 +12,7 @@ pydantic
 lxml
 python-docx
 pdfplumber
+pypdfium2
 ddgs
 lmscan
 reportlab

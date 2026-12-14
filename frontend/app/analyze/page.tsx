@@ -2,7 +2,6 @@
 
 import { useRouter } from "next/navigation"
 import { useState, useCallback, useRef, useEffect } from "react"
-import dynamic from "next/dynamic"
 import { TextUpload } from "@/components/TextUpload"
 import { AnalysisProgress } from "@/components/AnalysisProgress"
 import { Card, CardHeader, CardContent } from "@/components/ui/card"
@@ -11,14 +10,6 @@ import type { LiveProgress, WSMessage } from "@/types"
 
 const POLL_INTERVAL_MS = 2000
 const INITIAL_LIVE: LiveProgress = { status: "processing", progress: 0, message: "Iniciando análisis..." }
-
-const TextImprover = dynamic(() => import("@/components/TextImprover").then((m) => m.TextImprover), {
-  loading: () => <div className="h-48 skeleton-pulse rounded-xl bg-gray-100" />,
-})
-
-const ApaFormatter = dynamic(() => import("@/components/ApaFormatter").then((m) => m.ApaFormatter), {
-  loading: () => <div className="h-48 skeleton-pulse rounded-xl bg-gray-100" />,
-})
 
 export default function AnalyzePage() {
   const router = useRouter()
@@ -187,11 +178,6 @@ export default function AnalyzePage() {
             )}
           </CardContent>
         </Card>
-
-        <div className="grid gap-6 lg:grid-cols-2">
-          <TextImprover />
-          <ApaFormatter />
-        </div>
       </div>
     </div>
   )

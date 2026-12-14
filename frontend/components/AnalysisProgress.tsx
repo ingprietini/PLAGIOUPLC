@@ -4,7 +4,7 @@ import { Progress } from "@/components/ui/progress"
 import type { LiveProgress } from "@/types"
 
 const PASSES = [
-  { n: 1, label: "Búsqueda amplia" },
+  { n: 1, label: "Fuentes conocidas y búsqueda amplia" },
   { n: 2, label: "Reintentos" },
   { n: 3, label: "Frases exactas" },
   { n: 4, label: "Verificación" },
@@ -19,9 +19,15 @@ const PROVIDER_LABEL: Record<string, string> = {
   brave: "Brave",
   mojeek: "Mojeek",
   startpage: "Startpage",
+  serper: "Google (Serper)",
+  brave_api: "Brave Search API",
+  google_cse: "Google Custom Search",
+  searxng: "SearXNG",
   openalex: "OpenAlex (artículos académicos)",
   crossref: "Crossref (artículos académicos)",
   wikipedia: "Wikipedia",
+  alicia: "ALICIA (repositorio nacional de tesis del Perú)",
+  lareferencia: "LA Referencia (repositorios de Latinoamérica)",
 }
 
 function formatElapsed(seconds = 0) {
@@ -89,6 +95,29 @@ export function AnalysisProgress({ live, connection }: AnalysisProgressProps) {
           )
         })}
       </ol>
+
+      {/* En cola: hay más análisis en curso */}
+      {activity?.stage === "queue" && (
+        <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+          <p className="font-semibold">Tu análisis está en cola</p>
+          <p className="mt-1">
+            {activity.queue_position && activity.queue_position > 1
+              ? `Hay ${activity.queue_position - 1} análisis antes que el tuyo.`
+              : "El tuyo es el siguiente."}{" "}
+            Para que cada revisión sea completa, el servidor procesa pocos análisis a la vez. No cierres la página.
+          </p>
+        </div>
+      )}
+
+      {activity?.stage === "index" && (
+        <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/60 p-3">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-900">Investigando ahora</p>
+          <p className="mt-1 text-xs text-blue-900">
+            Buscando en el índice de fuentes que la plataforma ya verificó, sin consultar internet
+            {activity.total ? `: ${activity.total} fuentes conocidas comparten frases con tu texto` : "..."}
+          </p>
+        </div>
+      )}
 
       {/* Qué se está investigando ahora */}
       {activity && (activity.stage === "search" || activity.stage === "fetch" || activity.stage === "match" || activity.stage === "repository") && (

@@ -6,18 +6,21 @@ import re
 import importlib
 import html
 import time
-from datetime import datetime
-from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Form, UploadFile, File, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from docx import Document
 
-from config import MAX_WORD_LIMIT, MAX_UPLOAD_SIZE
+from config import (
+    CACHE_CLEANUP_HOURS, CACHE_TTL_DAYS, ENABLE_REPOSITORY, MAX_UPLOAD_SIZE, MAX_WORD_LIMIT, REPOSITORY_MAX_DOCS,
+)
 import analysis_runner
-from models.database import init_db, dispose_engine, get_db, Analysis, SessionLocal, Source, Suggestion
+from models.database import init_db, dispose_engine, engine, get_db, Analysis, SessionLocal, Source, Suggestion
 from parser import extract_text_from_bytes, get_word_count, truncate_text, SUPPORTED_EXTENSIONS
+from plagiarism import cache, source_index, traffic
 from plagiarism.search import close_client
 from apa.formatter import format_apa, format_mla, format_chicago, CITATION_STYLES
 
@@ -45,9 +48,17 @@ def _safe_filename(value: str) -> str:
     return compact[:80] or "informe"
 
 
+_XML_UNSAFE_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _xml_safe(value: str | None) -> str:
+    """Quita caracteres que Word (XML) no admite: uno solo bastaba para que el informe DOCX fallara."""
+    return _XML_UNSAFE_RE.sub(" ", value or "")
+
+
 def _segment_excerpt(segment) -> str:
     if isinstance(segment, str):
-        return segment.strip()
+        return _xml_safe(segment.strip())
     if isinstance(segment, dict):
         source_excerpt = (segment.get("source_excerpt") or "").strip()
         text_excerpt = (segment.get("text_excerpt") or "").strip()
@@ -59,12 +70,12 @@ def _segment_excerpt(segment) -> str:
             parts.append(f"Web: {source_excerpt}")
         if text_excerpt:
             parts.append(f"Documento: {text_excerpt}")
-        return " | ".join(parts)
+        return _xml_safe(" | ".join(parts))
     return ""
 
 
 def _iter_text_blocks(text: str, max_chars: int = 1400) -> list[str]:
-    value = (text or "").replace("\r\n", "\n")
+    value = _xml_safe((text or "").replace("\r\n", "\n").replace("\x0c", "\n"))
     blocks: list[str] = []
     for line in value.split("\n"):
         clean = line.strip()
@@ -152,11 +163,41 @@ def _annotate_text_block(block: str, notes: list[dict]) -> str:
     return escaped
 
 
+async def _maintenance_loop() -> None:
+    """Limpieza periódica: cachés vencidas, páginas vencidas del índice local y cupos antiguos.
+
+    Sin ella, la base de datos crecería sin límite con el uso (Neon y Supabase gratuitos
+    tienen 0.5 GB). Con ENABLE_REPOSITORY también indexa documentos previos.
+    """
+    await asyncio.sleep(60)  # deja que el servidor termine de arrancar
+    while True:
+        try:
+            removed = await traffic.run_in("db", cache.purge_expired)
+            cutoff = datetime.utcnow() - timedelta(days=CACHE_TTL_DAYS)
+            pages = await traffic.run_in("db", source_index.purge_pages_older_than, cutoff)
+            await traffic.run_in("db", traffic.purge_usage)
+            added = 0
+            if ENABLE_REPOSITORY:
+                added = await traffic.run_in("index", source_index.backfill_analyses, REPOSITORY_MAX_DOCS)
+            logger.info("Limpieza: %s; índice local: %d páginas vencidas, %d documentos previos indexados",
+                        removed, pages, added)
+        except Exception as exc:
+            logger.warning("la limpieza periódica falló: %s", exc)
+        await asyncio.sleep(max(0.1, CACHE_CLEANUP_HOURS) * 3600)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     init_db()
+    maintenance = asyncio.create_task(_maintenance_loop())
+    # Precarga en segundo plano los módulos pesados del análisis (scikit-learn).
+    warm_up = asyncio.create_task(asyncio.to_thread(analysis_runner.load_modules))
     yield
+    warm_up.cancel()
+    maintenance.cancel()
+    with suppress(asyncio.CancelledError):
+        await maintenance
     dispose_engine()
     await close_client()
 
@@ -190,45 +231,89 @@ async def general_exception_handler(request, exc: Exception):
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+    # "database" permite comprobar desde fuera que el servidor usa Postgres y no SQLite.
+    return {"status": "ok", "timestamp": datetime.utcnow().isoformat(), "database": engine.dialect.name}
 
 
-@app.get("/api/diagnostics/search")
-async def diagnostics_search():
-    """Prueba cada proveedor de búsqueda desde el servidor (sin caché)."""
-    import time
+_DIAG_TTL = 60.0
+_diag_cache: dict = {"at": 0.0, "report": None}
+_diag_lock = asyncio.Lock()
+
+
+async def _probe_providers() -> dict:
+    """Prueba cada proveedor directamente (sin caché ni pausas), para diagnosticar bloqueos."""
     from ddgs import DDGS
-    from config import SEARCH_WEB_ENGINES
+    from config import OPENALEX_API_KEY, SEARCH_WEB_ENGINES, SEARXNG_URL, SERPER_API_KEY
     from plagiarism import search as search_mod
 
     query = "En un lugar de la Mancha de cuyo nombre no quiero acordarme no ha mucho tiempo que vivía un hidalgo"
 
-    def run_engine(engine: str) -> dict:
+    def run_engine(engine_name: str) -> dict:
         start = time.time()
         try:
-            results = DDGS(timeout=10).text(query, max_results=5, backend=engine, region="es-es") or []
+            results = DDGS(timeout=10).text(query, max_results=5, backend=engine_name, region="es-es") or []
             return {"ok": bool(results), "results": len(results), "seconds": round(time.time() - start, 1)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:160], "seconds": round(time.time() - start, 1)}
 
-    engines = await asyncio.gather(*(asyncio.to_thread(run_engine, e) for e in SEARCH_WEB_ENGINES))
+    engines = await asyncio.gather(*(traffic.run_in("net", run_engine, e) for e in SEARCH_WEB_ENGINES))
     report = {"web": dict(zip(SEARCH_WEB_ENGINES, engines))}
 
     client = await search_mod.get_api_client()
     checks = {
-        "openalex": ("https://api.openalex.org/works", {"search": "hidalgo lanza astillero", "per-page": 1}),
+        "openalex": ("https://api.openalex.org/works", {"search": "hidalgo lanza astillero", "per-page": 1,
+                                                         **({"api_key": OPENALEX_API_KEY} if OPENALEX_API_KEY else {})}),
         "crossref": ("https://api.crossref.org/works", {"query": "hidalgo lanza astillero", "rows": 1}),
         "wikipedia": ("https://es.wikipedia.org/w/api.php",
                       {"action": "query", "list": "search", "srsearch": "hidalgo lanza astillero", "format": "json"}),
+        "alicia": ("https://alicia.concytec.gob.pe/vufind/api/v1/search", {"lookfor": "calidad de servicio", "limit": 1}),
+        "lareferencia": ("https://www.lareferencia.info/vufind/api/v1/search", {"lookfor": "calidad de servicio", "limit": 1}),
     }
-    apis = {}
-    for name, (url, params) in checks.items():
+    if SEARXNG_URL:
+        checks["searxng"] = (f"{SEARXNG_URL}/search", {"q": "hidalgo lanza astillero", "format": "json"})
+
+    async def check(url: str, params: dict) -> dict:
+        start = time.time()
         try:
             r = await client.get(url, params=params)
-            apis[name] = {"ok": r.status_code == 200, "status": r.status_code}
+            return {"ok": r.status_code == 200, "status": r.status_code, "seconds": round(time.time() - start, 1)}
         except Exception as exc:
-            apis[name] = {"ok": False, "error": str(exc)[:160]}
+            return {"ok": False, "error": str(exc)[:160], "seconds": round(time.time() - start, 1)}
+
+    names = list(checks)
+    results = await asyncio.gather(*(check(*checks[n]) for n in names))
+    apis = dict(zip(names, results))
+    if SERPER_API_KEY:
+        start = time.time()
+        try:
+            r = await client.post("https://google.serper.dev/search", json={"q": "hidalgo lanza astillero", "num": 1},
+                                  headers={"X-API-KEY": SERPER_API_KEY})
+            apis["serper"] = {"ok": r.status_code == 200, "status": r.status_code, "seconds": round(time.time() - start, 1)}
+        except Exception as exc:
+            apis["serper"] = {"ok": False, "error": str(exc)[:160]}
     report["apis"] = apis
+    return report
+
+
+@app.get("/api/diagnostics/search")
+async def diagnostics_search():
+    """Estado de la búsqueda: prueba directa de cada proveedor (se repite como máximo cada
+    60 s, para que la propia página de diagnóstico no cause bloqueos), pausas globales,
+    cupos, cola de análisis e índice local."""
+    async with _diag_lock:
+        if _diag_cache["report"] is None or time.monotonic() - _diag_cache["at"] > _DIAG_TTL:
+            _diag_cache["report"] = await _probe_providers()
+            _diag_cache["at"] = time.monotonic()
+        report = dict(_diag_cache["report"])
+    report["probe_age_seconds"] = int(time.monotonic() - _diag_cache["at"])
+    report["database"] = engine.dialect.name
+    report["traffic"] = traffic.health()
+    report["queue"] = analysis_runner.queue_info()
+    try:
+        report["local_index"] = await traffic.run_in("db", source_index.stats)
+        report["usage_today"] = await traffic.run_in("db", traffic.usage_today)
+    except Exception as exc:
+        report["local_index"] = {"error": str(exc)[:160]}
     return report
 
 
@@ -245,8 +330,10 @@ async def root():
 ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx", ".doc", ".odt"}
 
 
+# Los endpoints que usan la base de datos son funciones normales (def): FastAPI los ejecuta
+# en su grupo de hilos y no bloquean el bucle de eventos que atiende a los demás usuarios.
 @app.post("/api/analyze")
-async def create_analysis(text: str = Form(...), title: str = Form(None), db: Session = Depends(get_db)):
+def create_analysis(text: str = Form(...), title: str = Form(None), db: Session = Depends(get_db)):
     word_count = len(text.split())
     if word_count > MAX_WORD_LIMIT:
         raise HTTPException(status_code=400, detail=f"El texto excede el límite de {MAX_WORD_LIMIT} palabras")
@@ -265,8 +352,16 @@ async def create_analysis(text: str = Form(...), title: str = Form(None), db: Se
     return {"status": "ok", "id": analysis.id, "word_count": word_count}
 
 
+def _insert_analysis(title: str, text: str, word_count: int) -> str:
+    with SessionLocal() as db:
+        analysis = Analysis(title=title, original_text=text, word_count=word_count, status="pending")
+        db.add(analysis)
+        db.commit()
+        return analysis.id
+
+
 @app.post("/api/upload")
-async def upload_analysis(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_analysis(file: UploadFile = File(...)):
     ext = "." + file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
@@ -279,7 +374,8 @@ async def upload_analysis(file: UploadFile = File(...), db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="El archivo excede el tamaño máximo de 50 MB")
 
     try:
-        text = extract_text_from_bytes(content, file.filename)
+        # Extraer texto de un PDF o DOCX usa CPU: se hace en un hilo aparte.
+        text = await asyncio.to_thread(extract_text_from_bytes, content, file.filename)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error al leer el archivo: {str(e)}")
 
@@ -292,21 +388,13 @@ async def upload_analysis(file: UploadFile = File(...), db: Session = Depends(ge
         word_count = MAX_WORD_LIMIT
 
     title = file.filename.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").title()
+    analysis_id = await traffic.run_in("db", _insert_analysis, title, text, word_count)
 
-    analysis = Analysis(
-        title=title,
-        original_text=text,
-        word_count=word_count,
-        status="pending",
-    )
-    db.add(analysis)
-    db.commit()
-
-    return {"status": "ok", "id": analysis.id, "word_count": word_count, "filename": file.filename}
+    return {"status": "ok", "id": analysis_id, "word_count": word_count, "filename": file.filename}
 
 
 @app.get("/api/analyze/{analysis_id}")
-async def get_analysis(analysis_id: str, db: Session = Depends(get_db)):
+def get_analysis(analysis_id: str, db: Session = Depends(get_db)):
     analysis = db.query(Analysis).filter(Analysis.id == analysis_id).first()
     if not analysis:
         raise HTTPException(status_code=404, detail="Análisis no encontrado")
@@ -370,7 +458,7 @@ async def get_analysis(analysis_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/api/analyze/{analysis_id}/report/docx")
-async def download_analysis_report_docx(analysis_id: str, db: Session = Depends(get_db)):
+def download_analysis_report_docx(analysis_id: str, db: Session = Depends(get_db)):
     analysis = db.query(Analysis).filter(Analysis.id == analysis_id).first()
     if not analysis:
         raise HTTPException(status_code=404, detail="Análisis no encontrado")
@@ -383,7 +471,7 @@ async def download_analysis_report_docx(analysis_id: str, db: Session = Depends(
 
     # Primera hoja: resumen consolidado del análisis.
     doc.add_heading("Informe de Detección de Plagio", level=0)
-    doc.add_paragraph(f"Análisis: {analysis.title}")
+    doc.add_paragraph(f"Análisis: {_xml_safe(analysis.title)}")
     doc.add_paragraph(f"ID: {analysis.id}")
     doc.add_paragraph(f"Fecha: {analysis.completed_at.isoformat() if analysis.completed_at else datetime.utcnow().isoformat()}")
 
@@ -405,7 +493,7 @@ async def download_analysis_report_docx(analysis_id: str, db: Session = Depends(
         doc.add_paragraph("No se encontraron fuentes con coincidencias.")
     else:
         for idx, source in enumerate(sources, start=1):
-            doc.add_paragraph(f"{idx}. {source.title or 'Sin título'} ({source.similarity}%)", style="List Number")
+            doc.add_paragraph(f"{idx}. {_xml_safe(source.title) or 'Sin título'} ({source.similarity}%)", style="List Number")
             doc.add_paragraph(f"URL: {source.url}")
 
     doc.add_heading("Hallazgos y sugerencias", level=1)
@@ -428,7 +516,7 @@ async def download_analysis_report_docx(analysis_id: str, db: Session = Depends(
         doc.add_paragraph("Sin detalle de fuentes.")
     else:
         for idx, source in enumerate(sources, start=1):
-            doc.add_heading(f"Fuente {idx}: {source.title or 'Sin título'}", level=2)
+            doc.add_heading(f"Fuente {idx}: {_xml_safe(source.title) or 'Sin título'}", level=2)
             doc.add_paragraph(f"URL: {source.url}")
             doc.add_paragraph(f"Similitud: {source.similarity}%")
 
@@ -467,7 +555,7 @@ async def download_analysis_report_docx(analysis_id: str, db: Session = Depends(
 
 
 @app.get("/api/analyze/{analysis_id}/report/pdf")
-async def download_analysis_report_pdf(analysis_id: str, db: Session = Depends(get_db)):
+def download_analysis_report_pdf(analysis_id: str, db: Session = Depends(get_db)):
     analysis = db.query(Analysis).filter(Analysis.id == analysis_id).first()
     if not analysis:
         raise HTTPException(status_code=404, detail="Análisis no encontrado")
@@ -644,7 +732,10 @@ def _db_progress(analysis_id: str) -> dict | None:
 @app.get("/api/analyze/{analysis_id}/progress")
 async def analysis_progress(analysis_id: str):
     """Progreso en vivo por HTTP (respaldo cuando el WebSocket se corta)."""
-    db_state = _db_progress(analysis_id)
+    snap = analysis_runner.snapshot(analysis_id)
+    if snap is not None and snap["status"] == "processing" and analysis_runner.is_running(analysis_id):
+        return snap  # en curso: el estado está en memoria, sin consultar la base de datos
+    db_state = await traffic.run_in("db", _db_progress, analysis_id)
     if db_state is None:
         raise HTTPException(status_code=404, detail="Análisis no encontrado")
     if db_state["status"] in ("pending", "processing") and not analysis_runner.is_running(analysis_id):
@@ -662,7 +753,7 @@ async def websocket_analyze(websocket: WebSocket, analysis_id: str):
     """Transmite el estado en vivo. Cerrar la conexión NO detiene el análisis."""
     await websocket.accept()
     try:
-        db_state = _db_progress(analysis_id)
+        db_state = await traffic.run_in("db", _db_progress, analysis_id)
         if db_state is None:
             await websocket.send_json({"type": "error", "message": "Análisis no encontrado"})
             return

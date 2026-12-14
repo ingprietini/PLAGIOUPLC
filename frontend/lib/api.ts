@@ -1,5 +1,5 @@
 import { cache } from "react"
-import type { AnalysisResponse, AnalysisResult, CitationRequest, LiveProgress } from "@/types"
+import type { AnalysisResponse, AnalysisResult, LiveProgress } from "@/types"
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? (
   process.env.NODE_ENV === "development" ? "http://localhost:8000" : ""
@@ -73,22 +73,6 @@ export function connectWebSocket(analysisId: string): WebSocket {
   const origin = baseUrl || (typeof window !== "undefined" ? window.location.origin : "")
   const wsUrl = origin.replace(/^http/, "ws")
   return new WebSocket(`${wsUrl}/ws/analyze/${analysisId}`)
-}
-
-export async function getCitationStyles(): Promise<Record<string, string>> {
-  return apiFetch(`${API_BASE}/api/styles`)
-}
-
-export async function formatCitation(data: CitationRequest): Promise<{ citation: string; style: string }> {
-  const formData = new FormData()
-  for (const [key, value] of Object.entries(data)) {
-    if (value) formData.append(key, value)
-  }
-
-  return apiFetch(`${API_BASE}/api/format/citation`, {
-    method: "POST",
-    body: formData,
-  })
 }
 
 export function getAnalysisReportDocxUrl(analysisId: string): string {

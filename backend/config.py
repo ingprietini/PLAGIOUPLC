@@ -35,7 +35,8 @@ def _float(name: str, default: float) -> float:
 
 # --- Búsqueda web ---
 SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "multi")  # multi | google (API de Google CSE)
-SEARCH_DELAY = _float("SEARCH_DELAY", 0.6)
+# Consultas simultáneas de un mismo análisis. El ritmo total por buscador (compartido por
+# todos los análisis) se ajusta con PROVIDER_LIMITS.
 SEARCH_CONCURRENCY = _int("SEARCH_CONCURRENCY", 3)
 MAX_RESULTS_PER_QUERY = _int("MAX_RESULTS_PER_QUERY", 6)
 # Pasada 1: consultas repartidas uniformemente por todo el documento.
@@ -47,6 +48,7 @@ SEARCH_WEB_ENGINES = [b.strip() for b in os.getenv(
     "SEARCH_WEB_ENGINES", "google,yahoo,yandex,duckduckgo,bing,brave,mojeek,startpage"
 ).split(",") if b.strip()]
 ENGINES_PER_QUERY = _int("ENGINES_PER_QUERY", 2)       # buscadores con resultados que se exigen por consulta
+# Fallos seguidos de un buscador para pausarlo en todos los análisis (la pausa se duplica en cada recaída).
 ENGINE_MAX_CONSECUTIVE_FAILS = _int("ENGINE_MAX_CONSECUTIVE_FAILS", 4)
 # Fuentes académicas y enciclopédicas (APIs abiertas, no bloquean servidores).
 ENABLE_OPENALEX = os.getenv("ENABLE_OPENALEX", "true").lower() != "false"
@@ -61,7 +63,46 @@ API_USER_AGENT = os.getenv("API_USER_AGENT", "AntiPlagioBot/1.0 (+https://www.me
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "")
 # Clave gratuita de OpenAlex (https://openalex.org/settings/api); sin ella limita mucho a servidores compartidos.
 OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
+# Documentos previos que se incorporan al índice en cada limpieza periódica (solo con ENABLE_REPOSITORY).
 REPOSITORY_MAX_DOCS = _int("REPOSITORY_MAX_DOCS", 300)
+
+# APIs de búsqueda web con clave: la única forma fiable de buscar en toda la web con
+# muchos usuarios (los buscadores sin clave bloquean la IP del servidor).
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "")        # resultados de Google (https://serper.dev)
+SEARXNG_URL = os.getenv("SEARXNG_URL", "").rstrip("/")   # instancia SearXNG propia con formato JSON activado
+
+# Repositorios académicos de Perú y Latinoamérica (API VuFind abierta, sin clave).
+ENABLE_ALICIA = os.getenv("ENABLE_ALICIA", "true").lower() != "false"              # tesis y artículos de Perú (Concytec)
+ENABLE_LAREFERENCIA = os.getenv("ENABLE_LAREFERENCIA", "true").lower() != "false"  # repositorios de Latinoamérica
+MAX_REPOSITORY_QUERIES = _int("MAX_REPOSITORY_QUERIES", 8)       # consultas por repositorio y análisis
+MAX_REPOSITORY_FULLTEXT = _int("MAX_REPOSITORY_FULLTEXT", 8)     # tesis/artículos cuyo texto completo se descarga
+# Frases exactas buscadas en Wikipedia por análisis (API oficial: rápida y sin bloqueos).
+MAX_WIKI_PHRASE_QUERIES = _int("MAX_WIKI_PHRASE_QUERIES", 30)
+# En páginas de repositorios y revistas, seguir la etiqueta citation_pdf_url para leer el PDF completo.
+FOLLOW_PDF_LINKS = os.getenv("FOLLOW_PDF_LINKS", "true").lower() != "false"
+
+# --- Uso masivo ---
+# Índice local: huellas de todas las páginas que la plataforma ya descargó. Se consulta antes
+# que internet, así que cuanto más se usa la plataforma, menos búsquedas externas necesita.
+ENABLE_LOCAL_INDEX = os.getenv("ENABLE_LOCAL_INDEX", "true").lower() != "false"
+LOCAL_INDEX_MAX_CANDIDATES = _int("LOCAL_INDEX_MAX_CANDIDATES", 25)
+LOCAL_INDEX_WINDOW = _int("LOCAL_INDEX_WINDOW", 14)  # winnowing: 1 huella cada ~7 palabras
+# Tope de huellas por documento: en tesis largas se espacian más (limita el tamaño de la base de datos).
+LOCAL_INDEX_MAX_FINGERPRINTS = _int("LOCAL_INDEX_MAX_FINGERPRINTS", 1500)
+# Análisis que se ejecutan a la vez; el resto espera en cola (evita saturar CPU, memoria y buscadores).
+MAX_CONCURRENT_ANALYSES = _int("MAX_CONCURRENT_ANALYSES", 2)
+# Límites por proveedor, compartidos por todos los análisis: "nombre=peticiones_por_segundo/simultáneas,..."
+# Ej.: "serper=10/5,web=0.3/1". Nombres: web, serper, brave_api, google_cse, searxng, wikipedia,
+# crossref, openalex, alicia, lareferencia, fetch, host.
+PROVIDER_LIMITS = os.getenv("PROVIDER_LIMITS", "")
+# Espera máxima por un turno con un proveedor; si se supera, la consulta se omite (por carga).
+PROVIDER_MAX_WAIT = _float("PROVIDER_MAX_WAIT", 20.0)
+# Cupo diario de APIs de pago, compartido entre reinicios: "serper=2000,brave_api=60" (0 o ausente = sin límite).
+PROVIDER_DAILY_LIMITS = os.getenv("PROVIDER_DAILY_LIMITS", "")
+# Conexiones a Postgres que mantiene abiertas el servidor.
+DB_POOL_SIZE = _int("DB_POOL_SIZE", 5)
+# Horas entre limpiezas de cachés vencidas (búsquedas, páginas e índice local).
+CACHE_CLEANUP_HOURS = _float("CACHE_CLEANUP_HOURS", 12.0)
 
 # --- Descarga de páginas ---
 MAX_SOURCES_TO_CHECK = _int("MAX_SOURCES_TO_CHECK", 60)

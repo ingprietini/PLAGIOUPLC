@@ -1,26 +1,33 @@
 """Proveedores de búsqueda y descarga de fuentes.
 
 Proveedores:
-- web:<motor>  Buscadores web consultados de forma explícita y separada mediante
-               ddgs (google, yahoo, yandex, duckduckgo, bing, brave, mojeek...).
-               Antes se usaba el modo "auto" de ddgs, que prioriza Wikipedia y
-               Grokipedia (solo devuelven un título) y elige el resto al azar:
-               resultados irrelevantes y no deterministas.
-- brave_api    Brave Search API oficial (opcional, requiere BRAVE_API_KEY).
-- google_cse   Google Custom Search API (opcional, requiere claves).
-- openalex     Artículos académicos con su resumen (API abierta).
-- crossref     Metadatos y resúmenes de artículos con DOI (API abierta).
-- wikipedia    Búsqueda y texto completo de artículos (API oficial).
+- web:<motor>   Buscadores web consultados de forma explícita y separada mediante
+                ddgs (google, yahoo, yandex, duckduckgo, bing, brave, mojeek...). Sin
+                clave: con muchos usuarios bloquean la IP del servidor.
+- serper        Resultados de Google vía API (requiere SERPER_API_KEY). Recomendado
+                para uso masivo.
+- brave_api     Brave Search API oficial (requiere BRAVE_API_KEY).
+- google_cse    Google Custom Search API (requiere claves; Google la cierra en 2027).
+- searxng       Instancia SearXNG propia (SEARXNG_URL): metabuscador desde otra IP.
+- openalex      Artículos académicos con su resumen (sin clave está muy limitada).
+- crossref      Metadatos y resúmenes de artículos con DOI (API abierta).
+- wikipedia     Búsqueda (también de frase exacta) y texto completo (API oficial).
+- alicia        Repositorio Nacional de Perú (Concytec): tesis y artículos de todas las
+                universidades peruanas (API VuFind abierta).
+- lareferencia  Red de repositorios de Latinoamérica (API VuFind abierta).
 
-Cada proveedor devuelve una lista de resultados, [] si no hubo, o None si
-falló (bloqueo, timeout); los fallos nunca se guardan en caché.
+Cada proveedor devuelve una lista de resultados, [] si no hubo, o None si falló
+(bloqueo, timeout); los fallos nunca se guardan en caché. Todas las peticiones pasan
+por plagiarism.traffic (límites compartidos, interruptores y deduplicación) y pueden
+lanzar traffic.Unavailable o traffic.Busy si el proveedor no se intentó.
 """
 
 import asyncio
 import logging
 import re
+import threading
 from html import unescape
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -28,14 +35,17 @@ from config import (
     API_USER_AGENT,
     BRAVE_API_KEY,
     FETCH_TIMEOUT,
+    FOLLOW_PDF_LINKS,
     GOOGLE_API_KEY,
     GOOGLE_CSE_ID,
     MAX_PAGE_BYTES,
     MAX_PAGE_CHARS,
     MAX_PDF_PAGES,
     OPENALEX_API_KEY,
+    SEARXNG_URL,
+    SERPER_API_KEY,
 )
-from plagiarism import cache
+from plagiarism import cache, traffic
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +63,17 @@ _BLOCK_TAGS_RE = re.compile(
 _BREAK_TAGS_RE = re.compile(r"<(?:br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
 _WIKI_HOST_RE = re.compile(r"^([a-z\-]+)(?:\.m)?\.wikipedia\.org$")
+_META_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+# Caracteres de control: no son texto y rompen el informe DOCX (XML). \x0c (salto de página) -> línea.
+_CONTROL_RE = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f￾￿]")
+_ATTR_RE = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+# Una página de repositorio o revista con menos texto que esto es una ficha: se busca su PDF.
+_LANDING_PAGE_CHARS = 6000
+
+_VUFIND_BASES = {
+    "alicia": "https://alicia.concytec.gob.pe/vufind",
+    "lareferencia": "https://www.lareferencia.info/vufind",
+}
 
 
 async def get_client() -> httpx.AsyncClient:
@@ -61,7 +82,7 @@ async def get_client() -> httpx.AsyncClient:
     if _shared_client is None:
         _shared_client = httpx.AsyncClient(
             timeout=httpx.Timeout(FETCH_TIMEOUT, connect=8.0),
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
             follow_redirects=True,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -79,6 +100,7 @@ async def get_api_client() -> httpx.AsyncClient:
     if _api_client is None:
         _api_client = httpx.AsyncClient(
             timeout=httpx.Timeout(20.0, connect=8.0),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
             follow_redirects=True,
             headers={"User-Agent": API_USER_AGENT, "Accept": "application/json"},
         )
@@ -109,12 +131,17 @@ def normalize_url(url: str) -> str:
     return urlunsplit(("https" if parsed.scheme.lower() == "https" else "http", netloc, path, parsed.query, ""))
 
 
+def sanitize_text(text: str) -> str:
+    """Quita caracteres de control (conserva saltos de línea y tabulaciones)."""
+    return _CONTROL_RE.sub(" ", (text or "").replace("\x0c", "\n"))
+
+
 def _clean_markup(value: str) -> str:
-    return re.sub(r"\s+", " ", unescape(_TAG_RE.sub(" ", value or ""))).strip()
+    return re.sub(r"\s+", " ", sanitize_text(unescape(_TAG_RE.sub(" ", value or "")))).strip()
 
 
-async def _get_json(url: str, params: dict, headers: dict | None = None, retries: int = 2) -> dict:
-    """GET a una API pública con reintentos ante límites de velocidad (429) o errores 5xx."""
+async def _get_json(url: str, params: dict, headers: dict | None = None, retries: int = 1) -> dict:
+    """GET a una API pública con un reintento ante límites de velocidad (429) o errores 5xx."""
     client = await get_api_client()
     for attempt in range(retries + 1):
         r = await client.get(url, params=params, headers=headers)
@@ -128,14 +155,49 @@ async def _get_json(url: str, params: dict, headers: dict | None = None, retries
     return {}
 
 
-async def _cached(provider: str, query: str, fetch, cache_empty: bool) -> list[dict] | None:
-    cached = cache.get_search(provider, query)
+async def _post_json(url: str, payload: dict, headers: dict | None = None, retries: int = 1) -> dict:
+    client = await get_api_client()
+    for attempt in range(retries + 1):
+        r = await client.post(url, json=payload, headers=headers)
+        if (r.status_code == 429 or r.status_code >= 500) and attempt < retries:
+            await asyncio.sleep(1.5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return r.json()
+    return {}
+
+
+def _web_judge(results: list[dict] | None) -> bool | None:
+    """Buscadores sin clave: un "sin resultados" no se cuenta como éxito ni como fallo."""
+    if results is None:
+        return False
+    return True if results else None
+
+
+async def _cached(
+    cache_key: str,
+    query: str,
+    fetch,
+    *,
+    limiter: str,
+    cache_empty: bool,
+    judge=None,
+    quota: bool = False,
+) -> list[dict] | None:
+    """Caché -> deduplicación en vuelo -> cupo diario -> turno del proveedor -> petición."""
+    cached = await cache.aget_search(cache_key, query)
     if cached is not None:
         return cached
-    results = await fetch()
-    if results is not None and (results or cache_empty):
-        cache.put_search(provider, query, results)
-    return results
+
+    async def leader():
+        if quota and not await traffic.take_quota(limiter):
+            raise traffic.Unavailable(f"{limiter}: cupo diario agotado")
+        results = await traffic.call(limiter, fetch, judge=judge)
+        if results is not None and (results or cache_empty):
+            await cache.aput_search(cache_key, query, results)
+        return results
+
+    return await traffic.single_flight(f"search|{cache_key}|{query}", leader)
 
 
 # --------------------------------------------------------------------------- web
@@ -159,9 +221,34 @@ async def search_web_engine(query: str, engine: str, num_results: int, region: s
         ]
 
     async def fetch():
-        return await asyncio.to_thread(_sync)
+        # ddgs es bloqueante: corre en el grupo de hilos de red, no en el de la base de datos.
+        return await traffic.run_in("net", _sync)
 
-    return await _cached(f"web:{engine}:{region}:{num_results}", query, fetch, cache_empty=False)
+    return await _cached(f"web:{engine}:{region}:{num_results}", query, fetch,
+                         limiter=f"web:{engine}", cache_empty=False, judge=_web_judge)
+
+
+async def search_serper(query: str, num_results: int, lang: str) -> list[dict] | None:
+    """Resultados de Google vía Serper (https://serper.dev). Admite frases exactas entre comillas."""
+    if not SERPER_API_KEY:
+        return None
+
+    async def fetch():
+        try:
+            data = await _post_json(
+                "https://google.serper.dev/search",
+                {"q": query, "num": min(max(num_results, 1), 10), "hl": lang},
+                headers={"X-API-KEY": SERPER_API_KEY},
+            )
+        except Exception as exc:
+            logger.info("serper failed: %s", exc)
+            return None
+        return [
+            {"url": i.get("link", ""), "title": i.get("title", ""), "snippet": i.get("snippet", ""), "provider": "serper"}
+            for i in data.get("organic", [])
+        ]
+
+    return await _cached(f"serper:{lang}:{num_results}", query, fetch, limiter="serper", cache_empty=True, quota=True)
 
 
 async def search_brave_api(query: str, num_results: int, lang: str) -> list[dict] | None:
@@ -184,7 +271,7 @@ async def search_brave_api(query: str, num_results: int, lang: str) -> list[dict
             for i in items
         ]
 
-    return await _cached(f"brave_api:{lang}:{num_results}", query, fetch, cache_empty=True)
+    return await _cached(f"brave_api:{lang}:{num_results}", query, fetch, limiter="brave_api", cache_empty=True, quota=True)
 
 
 async def search_google_cse(query: str, num_results: int) -> list[dict] | None:
@@ -206,7 +293,26 @@ async def search_google_cse(query: str, num_results: int) -> list[dict] | None:
             for i in items
         ]
 
-    return await _cached(f"google_cse:{num_results}", query, fetch, cache_empty=True)
+    return await _cached(f"google_cse:{num_results}", query, fetch, limiter="google_cse", cache_empty=True, quota=True)
+
+
+async def search_searxng(query: str, num_results: int, lang: str) -> list[dict] | None:
+    """Instancia SearXNG propia (debe tener activado el formato JSON en settings.yml)."""
+    if not SEARXNG_URL:
+        return None
+
+    async def fetch():
+        try:
+            data = await _get_json(f"{SEARXNG_URL}/search", {"q": query, "format": "json", "language": lang, "safesearch": 0})
+        except Exception as exc:
+            logger.info("searxng failed: %s", exc)
+            return None
+        return [
+            {"url": i.get("url", ""), "title": i.get("title", ""), "snippet": _clean_markup(i.get("content", "")), "provider": "searxng"}
+            for i in data.get("results", [])[:num_results]
+        ]
+
+    return await _cached(f"searxng:{lang}:{num_results}", query, fetch, limiter="searxng", cache_empty=False, judge=_web_judge)
 
 
 # --------------------------------------------------------------------------- académico
@@ -254,7 +360,7 @@ async def search_openalex(query: str, num_results: int = 5) -> list[dict] | None
                 results.append({"url": oa_url, "title": title, "snippet": abstract[:300], "provider": "openalex_oa"})
         return results
 
-    return await _cached(f"openalex:{num_results}", query, fetch, cache_empty=True)
+    return await _cached(f"openalex:{num_results}", query, fetch, limiter="openalex", cache_empty=True)
 
 
 async def search_crossref(query: str, num_results: int = 5) -> list[dict] | None:
@@ -281,32 +387,84 @@ async def search_crossref(query: str, num_results: int = 5) -> list[dict] | None
             })
         return results
 
-    return await _cached(f"crossref:{num_results}", query, fetch, cache_empty=True)
+    return await _cached(f"crossref:{num_results}", query, fetch, limiter="crossref", cache_empty=True)
+
+
+async def search_vufind(name: str, query: str, num_results: int = 5) -> list[dict] | None:
+    """Repositorios con VuFind (ALICIA, LA Referencia): tesis y artículos con su resumen.
+
+    Admite frase exacta entre comillas. El resumen se compara directamente; el texto
+    completo se obtiene descargando la ficha del repositorio y su PDF (citation_pdf_url).
+    """
+    base = _VUFIND_BASES[name]
+
+    async def fetch():
+        try:
+            data = await _get_json(
+                f"{base}/api/v1/search",
+                {"lookfor": query, "type": "AllFields", "limit": num_results,
+                 "field[]": ["id", "title", "summary", "urls"]},
+            )
+        except Exception as exc:
+            logger.info("%s failed: %s", name, exc)
+            return None
+        if data.get("status") not in (None, "OK"):
+            return None
+        results = []
+        for rec in data.get("records", []) or []:
+            title = _clean_markup(rec.get("title") or "")
+            summary = _clean_markup(" ".join(rec.get("summary") or []))
+            links = [u.get("url") for u in (rec.get("urls") or []) if isinstance(u, dict) and u.get("url")]
+            rec_id = rec.get("id")
+            url = links[0] if links else (f"{base}/Record/{quote(str(rec_id), safe='')}" if rec_id else "")
+            if not url:
+                continue
+            item = {"url": url, "title": title, "snippet": summary[:300], "provider": name}
+            if summary:
+                item["content"] = f"{title}. {summary}"
+            results.append(item)
+        return results
+
+    return await _cached(f"{name}:{num_results}", query, fetch, limiter=name, cache_empty=True)
 
 
 # --------------------------------------------------------------------------- wikipedia
 
 async def wikipedia_article_text(lang: str, title: str) -> str | None:
     url = f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
-    cached = cache.get_page(url)
+    cached = await cache.aget_page(url)
     if cached is not None:
         return cached
+
+    async def request():
+        try:
+            data = await _get_json(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                {"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
+                 "titles": title, "format": "json", "formatversion": 2},
+            )
+            return data.get("query", {}).get("pages", [])
+        except Exception as exc:
+            logger.info("wikipedia extract failed: %s", exc)
+            return None
+
+    async def leader():
+        pages = await traffic.call("wikipedia", request)
+        if pages is None:
+            return None
+        text = sanitize_text((pages[0].get("extract") or "")[:MAX_PAGE_CHARS]) if pages else ""
+        await cache.aput_page(url, text)
+        return text
+
     try:
-        data = await _get_json(
-            f"https://{lang}.wikipedia.org/w/api.php",
-            {"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
-                    "titles": title, "format": "json", "formatversion": 2},
-        )
-        pages = data.get("query", {}).get("pages", [])
-    except Exception as exc:
-        logger.info("wikipedia extract failed: %s", exc)
+        return await traffic.single_flight(f"page|{url}", leader)
+    except (traffic.Unavailable, traffic.Busy):
         return None
-    text = (pages[0].get("extract") or "")[:MAX_PAGE_CHARS] if pages else ""
-    cache.put_page(url, text)
-    return text
 
 
 async def search_wikipedia(query: str, lang: str, num_results: int = 3) -> list[dict] | None:
+    """Búsqueda en Wikipedia. Con la consulta entre comillas busca la frase exacta."""
+
     async def fetch():
         try:
             data = await _get_json(
@@ -328,7 +486,7 @@ async def search_wikipedia(query: str, lang: str, num_results: int = 3) -> list[
             for h in hits
         ]
 
-    return await _cached(f"wikipedia:{lang}:{num_results}", query, fetch, cache_empty=True)
+    return await _cached(f"wikipedia:{lang}:{num_results}", query, fetch, limiter="wikipedia", cache_empty=True)
 
 
 # --------------------------------------------------------------------------- descarga
@@ -344,8 +502,60 @@ def extract_text_from_html(html: str) -> str:
     return "\n".join(lines)[:MAX_PAGE_CHARS]
 
 
+def citation_pdf_url(html: str, base_url: str) -> str | None:
+    """Enlace al PDF completo que declaran DSpace, OJS y otros repositorios (etiqueta citation_pdf_url)."""
+    for tag in _META_RE.findall(html[:400000]):
+        attrs = {m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3) or "")
+                 for m in _ATTR_RE.finditer(tag)}
+        if (attrs.get("name") or "").lower() == "citation_pdf_url" and attrs.get("content"):
+            try:
+                return urljoin(base_url, unescape(attrs["content"].strip()))
+            except ValueError:  # URL mal formada en la página
+                return None
+    return None
+
+
+# PDFium no admite llamadas simultáneas desde varios hilos: se serializa (es ~20 veces
+# más rápido que pdfplumber, así que la espera es mínima).
+_PDFIUM_LOCK = threading.Lock()
+
+
+def _extract_pdf_pdfium(content: bytes) -> str:
+    import pypdfium2 as pdfium
+
+    parts: list[str] = []
+    size = 0
+    with _PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(content)
+        try:
+            for i in range(min(len(doc), MAX_PDF_PAGES)):
+                page = doc[i]
+                textpage = page.get_textpage()
+                try:
+                    text = textpage.get_text_range() or ""
+                finally:
+                    textpage.close()
+                    page.close()
+                parts.append(text)
+                size += len(text)
+                if size >= MAX_PAGE_CHARS:
+                    break
+        finally:
+            doc.close()
+    text = "\n\n".join(parts).replace("\r\n", "\n")
+    # PDFium marca con U+FFFE (o \x02) el guion de una palabra partida a fin de línea
+    # ("poe￾sía"): se quita para recuperar la palabra completa ("poesía").
+    return text.replace("￾", "").replace("\x02", "")[:MAX_PAGE_CHARS]
+
+
 def _extract_pdf_bytes(content: bytes) -> str:
     """Texto de un PDF descargado, limitado a MAX_PDF_PAGES páginas y MAX_PAGE_CHARS caracteres."""
+    try:
+        text = _extract_pdf_pdfium(content)
+        if text.strip():
+            return text
+    except Exception as exc:
+        logger.info("pdfium no pudo leer el PDF, se usa pdfplumber: %s", exc)
     try:
         import io
         import pdfplumber
@@ -365,29 +575,16 @@ def _extract_pdf_bytes(content: bytes) -> str:
         return ""
 
 
-async def fetch_page_text(url: str) -> str | None:
-    """Texto de la página (con caché). None si no se pudo descargar (se reintentará)."""
-    parsed = urlsplit(url)
-    wiki = _WIKI_HOST_RE.match(parsed.netloc)
-    if wiki and parsed.path.startswith("/wiki/"):
-        # Wikipedia bloquea navegadores simulados; se usa su API oficial.
-        return await wikipedia_article_text(wiki.group(1), unquote(parsed.path[len("/wiki/"):]).replace("_", " "))
-
-    cached = cache.get_page(url)
-    if cached is not None:
-        return cached
-
-    if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
-        return ""
-
+async def _download(url: str):
+    """Descarga cruda. Devuelve (estado, content_type, cuerpo, codificación, url_final) o None si falló."""
     client = await get_client()
     try:
         async with client.stream("GET", url) as response:
             status = response.status_code
+            final_url = str(response.url)
             if 400 <= status < 500 and status not in (408, 425, 429):
                 # Error permanente (404, 403, 410...): no se reintenta; se usa el fragmento del buscador.
-                cache.put_page(url, "")
-                return ""
+                return "gone", "", b"", "", final_url
             response.raise_for_status()
             content_type = response.headers.get("content-type", "").lower()
             chunks: list[bytes] = []
@@ -397,25 +594,72 @@ async def fetch_page_text(url: str) -> str | None:
                 if size > MAX_PAGE_BYTES:
                     break
                 chunks.append(chunk)
-            body = b"".join(chunks)
-            encoding = response.encoding or "utf-8"
+            return "ok", content_type, b"".join(chunks), response.encoding or "utf-8", final_url
     except Exception as exc:
         logger.debug("fetch failed %s: %s", url, exc)
         return None
 
+
+async def _fetch_uncached(url: str, follow_pdf: bool) -> str | None:
+    """Descarga y extrae el texto sin usar la caché. None si no se pudo (se reintentará)."""
+    host = urlsplit(url).netloc.lower()
+    try:
+        # Turno por sitio (no saturar un mismo servidor) y del total de descargas del servidor.
+        fetched = await traffic.call(
+            f"host:{host}",
+            lambda: traffic.call("fetch", lambda: _download(url)),
+            judge=lambda r: r is not None,
+        )
+    except (traffic.Unavailable, traffic.Busy):
+        return None
+    if fetched is None:
+        return None
+    state, content_type, body, encoding, final_url = fetched
+    if state == "gone":
+        return ""
+
     if "pdf" in content_type or body[:5] == b"%PDF-":
-        text = await asyncio.to_thread(_extract_pdf_bytes, body)
-    elif "html" in content_type or "xml" in content_type or "text/plain" in content_type or not content_type:
+        return await asyncio.to_thread(_extract_pdf_bytes, body)
+    if "html" in content_type or "xml" in content_type or "text/plain" in content_type or not content_type:
         try:
             decoded = body.decode(encoding, errors="replace")
         except LookupError:
             decoded = body.decode("utf-8", errors="replace")
         if "text/plain" in content_type:
-            text = decoded[:MAX_PAGE_CHARS]
-        else:
-            text = await asyncio.to_thread(extract_text_from_html, decoded)
-    else:
-        text = ""
+            return decoded[:MAX_PAGE_CHARS]
+        text = await asyncio.to_thread(extract_text_from_html, decoded)
+        if follow_pdf and len(text) < _LANDING_PAGE_CHARS:
+            # Ficha de tesis o artículo: el texto completo está en el PDF enlazado.
+            pdf_url = citation_pdf_url(decoded, final_url)
+            pdf_key = normalize_url(pdf_url or "")
+            if pdf_key and pdf_key not in (normalize_url(url), normalize_url(final_url)):
+                pdf_text = await traffic.single_flight(f"pdf|{pdf_url}", lambda: _fetch_uncached(pdf_url, False))
+                if pdf_text and len(pdf_text) > len(text):
+                    text = f"{text}\n\n{pdf_text}"[:MAX_PAGE_CHARS]
+        return text
+    return ""
 
-    cache.put_page(url, text)
-    return text
+
+async def fetch_page_text(url: str) -> str | None:
+    """Texto de la página (con caché). None si no se pudo descargar (se reintentará)."""
+    parsed = urlsplit(url)
+    wiki = _WIKI_HOST_RE.match(parsed.netloc)
+    if wiki and parsed.path.startswith("/wiki/"):
+        # Wikipedia bloquea navegadores simulados; se usa su API oficial.
+        return await wikipedia_article_text(wiki.group(1), unquote(parsed.path[len("/wiki/"):]).replace("_", " "))
+
+    cached = await cache.aget_page(url)
+    if cached is not None:
+        return sanitize_text(cached)  # la caché puede tener textos guardados antes de limpiarlos
+
+    if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
+        return ""
+
+    async def leader():
+        text = await _fetch_uncached(url, FOLLOW_PDF_LINKS)
+        if text is not None:
+            text = sanitize_text(text)
+            await cache.aput_page(url, text)
+        return text
+
+    return await traffic.single_flight(f"page|{url}", leader)

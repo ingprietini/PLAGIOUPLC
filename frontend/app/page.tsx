@@ -19,7 +19,8 @@ export default function HomePage() {
           </h1>
           <p className="mt-6 text-lg leading-8 text-gray-600">
             Analiza documentos extensos, encuentra fuentes de posible plagio, obtén estadísticas
-            detalladas y mejora tu escritura con sugerencias inteligentes y formato APA/MLA.
+            detalladas en internet, bases académicas y repositorios de tesis, y mejora tu escritura con
+            sugerencias inteligentes.
           </p>
           <div className="mt-10 flex items-center justify-center gap-4">
             <Button size="lg" onClick={() => router.push("/analyze")}>
@@ -99,11 +100,11 @@ export default function HomePage() {
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     strokeWidth={1.5}
-                    d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"
+                    d="M4.26 10.147a60.436 60.436 0 00-.491 6.347A48.627 48.627 0 0112 20.904a48.627 48.627 0 018.232-4.41 60.46 60.46 0 00-.491-6.347m-15.482 0a50.57 50.57 0 00-2.658-.813A59.905 59.905 0 0112 3.493a59.902 59.902 0 0110.399 5.84c-.896.248-1.783.52-2.658.814m-15.482 0A50.697 50.697 0 0112 13.489a50.702 50.702 0 017.74-3.342M6.75 15a.75.75 0 100-1.5.75.75 0 000 1.5zm0 0v-3.675A55.378 55.378 0 0112 8.443m-7.007 11.55A5.981 5.981 0 006.75 15.75v-1.5"
                   />
                 ),
-                title: "Formato APA/MLA",
-                desc: "Genera citas y bibliografías en formato APA, MLA y Chicago automáticamente.",
+                title: "Repositorios académicos",
+                desc: "Compara con tesis y artículos de Perú y Latinoamérica (ALICIA, LA Referencia), Wikipedia y bases académicas, leyendo el texto completo de sus PDF.",
               },
               {
                 icon: (

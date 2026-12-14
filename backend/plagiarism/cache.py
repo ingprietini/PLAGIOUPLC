@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 from config import CACHE_TTL_DAYS
 from models.database import PageCache, SearchCache, SessionLocal, TextSourceMemory
+from plagiarism import traffic
 
 logger = logging.getLogger(__name__)
 
@@ -104,3 +105,48 @@ def remember_sources(text_hash: str, sources: list[dict]) -> None:
             db.commit()
     except Exception as exc:
         logger.warning("source memory write failed: %s", exc)
+
+
+# --------------------------------------------------------------------------- asíncrono
+# Con Postgres en red cada consulta tarda decenas de milisegundos: hacerla dentro del
+# bucle de eventos frenaba a todos los análisis y conexiones a la vez. Estas versiones
+# la ejecutan en el grupo de hilos de base de datos.
+
+async def aget_search(engine: str, query: str) -> list[dict] | None:
+    return await traffic.run_in("db", get_search, engine, query)
+
+
+async def aput_search(engine: str, query: str, results: list[dict]) -> None:
+    await traffic.run_in("db", put_search, engine, query, results)
+
+
+async def aget_page(url: str) -> str | None:
+    return await traffic.run_in("db", get_page, url)
+
+
+async def aput_page(url: str, content: str) -> None:
+    await traffic.run_in("db", put_page, url, content)
+
+
+async def aget_remembered_sources(text_hash: str) -> list[dict]:
+    return await traffic.run_in("db", get_remembered_sources, text_hash)
+
+
+async def aremember_sources(text_hash: str, sources: list[dict]) -> None:
+    await traffic.run_in("db", remember_sources, text_hash, sources)
+
+
+# --------------------------------------------------------------------------- limpieza
+
+def purge_expired() -> dict:
+    """Borra búsquedas, páginas y memorias vencidas (ya no se usan: solo ocupan espacio)."""
+    cutoff = datetime.utcnow() - timedelta(days=CACHE_TTL_DAYS)
+    with SessionLocal() as db:
+        removed = {
+            "search_cache": db.query(SearchCache).filter(SearchCache.created_at < cutoff).delete(synchronize_session=False),
+            "page_cache": db.query(PageCache).filter(PageCache.created_at < cutoff).delete(synchronize_session=False),
+            "text_source_memory": db.query(TextSourceMemory).filter(TextSourceMemory.updated_at < cutoff)
+            .delete(synchronize_session=False),
+        }
+        db.commit()
+    return removed

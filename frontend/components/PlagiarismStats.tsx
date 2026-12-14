@@ -18,6 +18,14 @@ const TYPE_COLORS: Record<string, string> = {
   repositorio: "bg-orange-500",
 }
 
+const SEARCH_NAMES: Record<string, string> = {
+  serper: "google (serper)",
+  brave_api: "brave api",
+  google_cse: "google cse",
+  alicia: "ALICIA",
+  lareferencia: "LA Referencia",
+}
+
 function Segment({ value, className, title }: { value: number; className: string; title: string }) {
   if (value <= 0) return null
   return <div className={className} style={{ width: `${Math.min(100, value)}%` }} title={title} />
@@ -45,10 +53,13 @@ export const PlagiarismStats = memo(function PlagiarismStats({
   const evasionDetected = !!evasion && (evasion.homoglyph_words > 0 || evasion.invisible_chars > 0)
   const health = stats.search_health
   const enginesOk = health
-    ? Object.entries(health.engines).filter(([, s]) => s.ok > 0).map(([name]) => name)
+    ? [
+        ...Object.entries(health.keyed ?? {}).filter(([, s]) => s.ok > 0).map(([name]) => name),
+        ...Object.entries(health.engines).filter(([, s]) => s.ok > 0).map(([name]) => name),
+      ].map((name) => SEARCH_NAMES[name] ?? name)
     : []
   const apisOk = health
-    ? Object.entries(health.apis).filter(([, s]) => s.ok > 0).map(([name]) => name)
+    ? Object.entries(health.apis).filter(([, s]) => s.ok > 0).map(([name]) => SEARCH_NAMES[name] ?? name)
     : []
 
   return (
@@ -164,6 +175,8 @@ export const PlagiarismStats = memo(function PlagiarismStats({
                 {enginesOk.length > 0 && ` · buscadores: ${enginesOk.join(", ")}`}
                 {apisOk.length > 0 && ` · bases: ${apisOk.join(", ")}`}
                 {` · ${health.candidates} fuentes candidatas`}
+                {(health.local_index ?? 0) > 0 && ` · ${health.local_index} del índice de la plataforma`}
+                {(health.busy_skipped ?? 0) > 0 && ` · ${health.busy_skipped} consultas omitidas por alta demanda`}
               </p>
             )}
           </CardContent>

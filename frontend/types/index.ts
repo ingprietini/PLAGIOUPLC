@@ -58,8 +58,15 @@ export interface AnalysisStats {
     web_queries: number
     web_queries_ok: number
     engines: Record<string, { ok: number; fail: number }>
-    apis: Record<string, { ok: number; fail: number }>
+    /** APIs web con clave (Serper, Brave, Google CSE, SearXNG) */
+    keyed?: Record<string, { ok: number; fail: number; skipped?: number }>
+    apis: Record<string, { ok: number; fail: number; skipped?: number }>
     candidates: number
+    /** fuentes sugeridas por el índice local de la plataforma */
+    local_index?: number
+    remembered?: number
+    /** consultas omitidas por alta demanda */
+    busy_skipped?: number
   }
   bibliography_excluded?: boolean
   search_passes?: Array<Record<string, number>>
@@ -138,6 +145,9 @@ export interface AnalysisActivity {
   total?: number
   similarity?: number
   found_sources?: number
+  /** posición en la cola de análisis (1 = el siguiente) */
+  queue_position?: number
+  running?: number
 }
 
 export interface LiveProgress {
@@ -169,18 +179,3 @@ export interface WSMessage extends Partial<Omit<LiveProgress, "status" | "progre
   suggestions_count?: number
 }
 
-export interface CitationRequest {
-  style: string
-  source_type: string
-  author?: string
-  title?: string
-  year?: string
-  url?: string
-  publisher?: string
-  journal?: string
-  volume?: string
-  issue?: string
-  pages?: string
-  doi?: string
-  site_name?: string
-}

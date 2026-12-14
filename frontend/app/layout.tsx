@@ -7,8 +7,8 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter" })
 export const metadata: Metadata = {
   title: "AntiPlagio - Detector de Plagio Inteligente",
   description:
-    "Analiza textos largos, detecta plagio, obtén estadísticas, fuentes y sugerencias para mejorar tu escritura con formato APA/MLA.",
-  keywords: ["plagio", "detector de plagio", "antiplagio", "apa", "formato apa", "originalidad"],
+    "Analiza textos largos, detecta plagio en internet, bases académicas y repositorios de tesis, y obtén estadísticas, fuentes y sugerencias para mejorar tu escritura.",
+  keywords: ["plagio", "detector de plagio", "antiplagio", "originalidad", "tesis", "similitud"],
   openGraph: {
     title: "AntiPlagio - Detector de Plagio Inteligente",
     description:
@@ -24,7 +24,7 @@ const jsonLd = {
   applicationCategory: "EducationalApplication",
   operatingSystem: "Web",
   description:
-    "Detector de plagio inteligente con análisis de similitud, búsqueda web, sugerencias de mejora y formato APA/MLA.",
+    "Detector de plagio inteligente con análisis de similitud, búsqueda web, repositorios académicos y sugerencias de mejora.",
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

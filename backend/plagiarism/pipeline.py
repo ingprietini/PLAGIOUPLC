@@ -1,17 +1,30 @@
 """Análisis de plagio en varias pasadas y con varios proveedores.
 
-Pasada 1 - Búsqueda amplia: frases repartidas por todo el documento en varios
-           buscadores web (cada consulta en al menos ENGINES_PER_QUERY motores),
-           más búsquedas por palabras clave en OpenAlex, Crossref y Wikipedia.
-Pasada 2 - Reintento: las consultas web que fallaron se repiten con espera y
-           con los motores que siguen respondiendo.
-Pasada 3 - Búsqueda dirigida: las oraciones que aún no tienen fuente se buscan
-           como frase exacta y por palabras clave en las fuentes académicas.
-Pasada 4 - Verificación: reintento de descargas fallidas, fuentes recordadas de
-           revisiones anteriores y (opcional) repositorio de documentos previos.
+Pasada 1 - Fuentes conocidas y búsqueda amplia.
+           a) Sin salir a internet: fuentes recordadas de revisiones anteriores del
+              mismo texto e índice local (páginas, PDFs y resúmenes que la plataforma ya
+              descargó para otros análisis, y documentos previos si ENABLE_REPOSITORY).
+           b) Solo las oraciones que siguen sin fuente se buscan fuera: una API con
+              clave (Serper, Brave, Google CSE o SearXNG) o, si no hay, varios
+              buscadores web; frases exactas en Wikipedia; palabras clave en OpenAlex,
+              Crossref, Wikipedia y repositorios de tesis de Perú y Latinoamérica
+              (ALICIA, LA Referencia).
+Pasada 2 - Reintento: las consultas web que fallaron se repiten si queda algún
+           buscador activo.
+Pasada 3 - Búsqueda dirigida: las oraciones que aún no tienen fuente se buscan como
+           frase exacta en la web, en Wikipedia y en los repositorios, y por palabras
+           clave en las bases académicas.
+Pasada 4 - Verificación: reintento de descargas fallidas.
 
-Consistencia: caché de búsquedas y páginas, memoria de fuentes por texto y
-orden determinista (nunca depende de qué respuesta de red llega primero).
+Uso masivo: cada petición pasa por plagiarism.traffic (ritmo y simultaneidad por
+proveedor compartidos por todos los análisis, pausa global de los proveedores que
+fallan, deduplicación de consultas idénticas en curso y cupos diarios). Cada página
+descargada alimenta el índice local, así que las búsquedas externas disminuyen a
+medida que la plataforma se usa.
+
+Consistencia: caché de búsquedas y páginas, memoria de fuentes por texto y orden
+determinista (nunca depende de qué respuesta de red llega primero). Las fuentes
+encontradas nunca se pierden entre revisiones; el índice puede aportar fuentes nuevas.
 """
 
 import asyncio
@@ -23,34 +36,41 @@ from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
 from config import (
+    ANALYSIS_TIME_BUDGET,
     BRAVE_API_KEY,
+    ENABLE_ALICIA,
     ENABLE_CROSSREF,
+    ENABLE_LAREFERENCIA,
+    ENABLE_LOCAL_INDEX,
     ENABLE_OPENALEX,
     ENABLE_REPOSITORY,
     ENABLE_WIKIPEDIA,
-    ENGINE_MAX_CONSECUTIVE_FAILS,
     ENGINES_PER_QUERY,
-    ANALYSIS_TIME_BUDGET,
     EXCLUDE_BIBLIOGRAPHY,
     FETCH_CALL_TIMEOUT,
     FETCH_CONCURRENCY,
     FETCH_ROUND_TIMEOUT,
     GOOGLE_API_KEY,
     GOOGLE_CSE_ID,
+    LOCAL_INDEX_MAX_CANDIDATES,
     MAX_API_QUERIES,
     MAX_QUERIES_PASS1,
     MAX_QUERIES_PASS3,
+    MAX_REPOSITORY_FULLTEXT,
+    MAX_REPOSITORY_QUERIES,
     MAX_RESULTS_PER_QUERY,
     MAX_SOURCES_TO_CHECK,
-    REPOSITORY_MAX_DOCS,
+    MAX_WIKI_PHRASE_QUERIES,
+    PROVIDER_MAX_WAIT,
     SEARCH_CALL_TIMEOUT,
     SEARCH_CONCURRENCY,
     SEARCH_ROUND_TIMEOUT,
-    SEARCH_DELAY,
     SEARCH_WEB_ENGINES,
+    SEARXNG_URL,
+    SERPER_API_KEY,
     SOURCE_FLAG_COVERAGE,
 )
-from plagiarism import cache
+from plagiarism import cache, source_index, traffic
 from plagiarism.alignment import PreparedDocument, SourceMatch, compare, prepare_document
 from plagiarism.search import (
     fetch_page_text,
@@ -59,6 +79,9 @@ from plagiarism.search import (
     search_crossref,
     search_google_cse,
     search_openalex,
+    search_searxng,
+    search_serper,
+    search_vufind,
     search_web_engine,
     search_wikipedia,
 )
@@ -74,14 +97,32 @@ logger = logging.getLogger(__name__)
 
 ProgressFn = Callable[..., Awaitable[None]]
 
-_ACADEMIC_PROVIDERS = {"openalex", "openalex_oa", "crossref"}
+LOCAL_PROVIDER = "indice_local"
+_REPOSITORY_DOC_CANDIDATES = 10  # documentos previos comparados por análisis (ENABLE_REPOSITORY)
+_ACADEMIC_PROVIDERS = {"openalex", "openalex_oa", "crossref", "alicia", "lareferencia"}
+# Proveedores cuyo texto completo (tesis, artículo abierto) se descarga aunque ya haya resumen.
+_FULLTEXT_PROVIDERS = {"openalex_oa", "alicia", "lareferencia"}
+# Proveedores que entregan resúmenes: se guardan en el índice local para reutilizarlos.
+_ABSTRACT_PROVIDERS = {"openalex", "crossref", "alicia", "lareferencia"}
 _ACADEMIC_HOST_HINTS = (
     ".edu", "scielo", "redalyc", "dialnet", "researchgate", "academia.edu", "repositorio", "repository",
     "handle.net", "doi.org", "springer", "sciencedirect", "elsevier", "core.ac.uk", "arxiv", "semanticscholar",
     "revistas", "journal", "ojs", "tesis", "thesis", "alicia.concytec", "renati", "redib", "latindex",
+    "lareferencia",
 )
 SOURCE_TYPE_LABELS = {"web": "Internet", "academico": "Publicaciones académicas", "wikipedia": "Wikipedia",
                       "repositorio": "Documentos previos"}
+_NAMES = {
+    "duckduckgo": "DuckDuckGo", "startpage": "Startpage", "google": "Google", "bing": "Bing", "yahoo": "Yahoo",
+    "yandex": "Yandex", "brave": "Brave", "mojeek": "Mojeek",
+    "serper": "Google (Serper)", "brave_api": "Brave Search API", "google_cse": "Google CSE", "searxng": "SearXNG",
+    "openalex": "OpenAlex", "crossref": "Crossref", "wikipedia": "Wikipedia",
+    "alicia": "ALICIA (repositorio nacional del Perú)", "lareferencia": "LA Referencia (repositorios de Latinoamérica)",
+}
+
+
+def _label(name: str) -> str:
+    return _NAMES.get(name.split(":", 1)[-1], name)
 
 
 @dataclass
@@ -94,6 +135,8 @@ class Candidate:
     provided_content: str = ""  # texto entregado por una API (resumen, artículo)
     content: str | None = None  # texto descargado; None = no descargado o fallo
     fetch_failed: bool = False
+    fulltext: bool = False  # descargar el texto completo aunque ya haya resumen (tesis, artículos abiertos)
+    academic: bool = False  # resumen académico recuperado del índice local
 
     @property
     def source_type(self) -> str:
@@ -102,13 +145,13 @@ class Candidate:
         host = urlsplit(self.url).netloc
         if host.endswith("wikipedia.org") or "wikipedia" in self.providers:
             return "wikipedia"
-        if self.providers & _ACADEMIC_PROVIDERS or any(h in self.url.lower() for h in _ACADEMIC_HOST_HINTS):
+        if self.academic or self.providers & _ACADEMIC_PROVIDERS or any(h in self.url.lower() for h in _ACADEMIC_HOST_HINTS):
             return "academico"
         return "web"
 
     @property
     def needs_fetch(self) -> bool:
-        return not self.provided_content or "openalex_oa" in self.providers
+        return not self.provided_content or self.fulltext
 
 
 @dataclass
@@ -163,19 +206,38 @@ class _Analysis:
         self.candidates: dict[str, Candidate] = {}
         self.matches: dict[str, SourceMatch] = {}
         self.queried: set[str] = set()
+        self.wiki_phrased: set[str] = set()
         self.passes: list[dict] = []
+        # Límites de ESTE análisis (reparto justo entre análisis simultáneos). El límite global
+        # por proveedor, compartido por todos, lo aplica plagiarism.traffic.
         self.web_sem = asyncio.Semaphore(max(1, SEARCH_CONCURRENCY))
         self.api_sem = asyncio.Semaphore(4)
-        # Límite por API para no provocar bloqueos por exceso de peticiones (429).
         self.provider_sems = {"openalex": asyncio.Semaphore(1), "crossref": asyncio.Semaphore(2),
-                              "wikipedia": asyncio.Semaphore(2)}
+                              "wikipedia": asyncio.Semaphore(3), "alicia": asyncio.Semaphore(1),
+                              "lareferencia": asyncio.Semaphore(1)}
         self.fetch_sem = asyncio.Semaphore(max(1, FETCH_CONCURRENCY))
-        self.engine_stats: dict[str, dict[str, int]] = {e: {"ok": 0, "fail": 0, "streak": 0} for e in SEARCH_WEB_ENGINES}
+        # Comparar textos usa CPU: se limita para no saturar servidores pequeños.
+        self.compare_sem = asyncio.Semaphore(2)
+        # APIs web con clave, en orden de preferencia: si una responde, no se usan los buscadores gratuitos.
+        self.keyed = [(name, fn) for name, fn, enabled in (
+            ("serper", lambda q: search_serper(q, MAX_RESULTS_PER_QUERY, self.lang), bool(SERPER_API_KEY)),
+            ("brave_api", lambda q: search_brave_api(q, MAX_RESULTS_PER_QUERY, self.lang), bool(BRAVE_API_KEY)),
+            ("google_cse", lambda q: search_google_cse(q, MAX_RESULTS_PER_QUERY), bool(GOOGLE_API_KEY and GOOGLE_CSE_ID)),
+            ("searxng", lambda q: search_searxng(q, MAX_RESULTS_PER_QUERY, self.lang), bool(SEARXNG_URL)),
+        ) if enabled]
+        self.repositories = [name for name, enabled in (("alicia", ENABLE_ALICIA), ("lareferencia", ENABLE_LAREFERENCIA))
+                             if enabled]
+        self.engine_stats: dict[str, dict[str, int]] = {e: {"ok": 0, "fail": 0, "skipped": 0} for e in SEARCH_WEB_ENGINES}
+        self.keyed_stats: dict[str, dict[str, int]] = {}
         self.api_stats: dict[str, dict[str, int]] = {}
         self.web_queries_total = 0
         self.web_queries_ok = 0
-        # Comparar textos usa CPU: se limita para no saturar servidores pequeños.
-        self.compare_sem = asyncio.Semaphore(2)
+        self.busy = 0  # consultas omitidas porque el proveedor no tuvo turno libre a tiempo (carga)
+        self.paused_announced: set[str] = set()
+        self.local = {"candidates": 0, "remembered": 0, "repository": 0}
+        self.searchable_count = 0
+        self.pending_after_local: int | None = None
+        self.fulltext_used = 0
         self.query_origin: dict[str, int] = {}
         self.current_pass = 0
         self.pct = 10
@@ -199,21 +261,30 @@ class _Analysis:
         words = self.doc.tokens.excerpt(self.doc.text, start, start + size, max_chars=200).strip(" ,;:.")
         return f'"{words}"'
 
-    def _keyword_query(self, idx: int) -> str:
-        """Palabras con contenido de la oración, en su forma original (para APIs académicas)."""
+    def _content_words(self, idx: int) -> list[tuple[int, str]]:
+        """Palabras con contenido de la oración (posición, forma original), sin repetir."""
         s = self.doc.sentences[idx]
         seen: set[str] = set()
-        words: list[str] = []
+        out: list[tuple[int, str]] = []
         for t in range(s.start_token, s.end_token):
             norm = self.doc.tokens.words[t]
             if not is_content_word(norm) or norm in seen or norm in STOP_WORDS:
                 continue
             seen.add(norm)
             a, b = self.doc.tokens.spans[t]
-            words.append(self.doc.text[a:b])
-            if len(words) >= 10:
-                break
-        return " ".join(words)
+            out.append((t, self.doc.text[a:b]))
+        return out
+
+    def _keyword_query(self, idx: int) -> str:
+        """Palabras con contenido de la oración, en su forma original (para APIs académicas)."""
+        return " ".join(w for _, w in self._content_words(idx)[:10])
+
+    def _repo_query(self, idx: int) -> str:
+        """Cinco palabras distintivas: los repositorios (VuFind) exigen que aparezcan todas."""
+        words = [(t, w) for t, w in self._content_words(idx)
+                 if len(w) >= 4 and not w.lower().endswith("mente")]
+        best = sorted(words, key=lambda tw: (-len(tw[1]), tw[0]))[:5]
+        return " ".join(w for _, w in sorted(best)) if len(best) >= 3 else ""
 
     def _sentence_coverage(self, idx: int, covered: set[int]) -> float:
         s = self.doc.sentences[idx]
@@ -239,9 +310,6 @@ class _Analysis:
                 cand.provided_content = r["content"]
 
     # ------------------------------------------------------------- actividad en vivo
-    _ENGINE_NAMES = {"duckduckgo": "DuckDuckGo", "startpage": "Startpage", "google": "Google", "bing": "Bing",
-                     "yahoo": "Yahoo", "yandex": "Yandex", "brave": "Brave", "mojeek": "Mojeek"}
-
     def _register_query(self, query: str, idx: int) -> str:
         """Recuerda qué oración del documento origina cada consulta (para mostrarla en vivo)."""
         if query and query not in self.query_origin:
@@ -269,6 +337,15 @@ class _Analysis:
         activity["found_sources"] = sum(1 for m in self.matches.values() if m.covered_words)
         await self.progress(self.pct, message, activity)
 
+    async def _announce_pause(self, name: str) -> None:
+        """Avisa una vez por análisis que un proveedor quedó en pausa global."""
+        if name in self.paused_announced or traffic.available(name):
+            return
+        self.paused_announced.add(name)
+        label = _label(name)
+        await self._activity(f"{label} no responde; se pausa para todos los análisis.", stage="search",
+                             provider=name.split(":", 1)[-1], log=f"{label} no responde: se pausa y se usan los demás")
+
     def _remaining(self, cap: float) -> float:
         return max(1.0, min(cap, self.deadline - time.monotonic()))
 
@@ -291,92 +368,117 @@ class _Analysis:
             await asyncio.gather(*pending, return_exceptions=True)
         return len(pending)
 
-    # ------------------------------------------------------------- búsqueda web
+    # ------------------------------------------------------------- búsqueda
+    async def _attempt(self, factory) -> tuple[str, list[dict] | None]:
+        """Una consulta con tiempo máximo. Estado: ok, empty, fail o skipped (no se intentó)."""
+        try:
+            res = await asyncio.wait_for(factory(), PROVIDER_MAX_WAIT + SEARCH_CALL_TIMEOUT)
+        except traffic.Busy:
+            self.busy += 1
+            return "skipped", None
+        except traffic.Unavailable:
+            return "skipped", None
+        except asyncio.TimeoutError:
+            return "fail", None
+        except Exception as exc:  # una consulta nunca debe romper el análisis
+            logger.info("consulta fallida: %s", exc)
+            return "fail", None
+        if res is None:
+            return "fail", None
+        return ("ok" if res else "empty"), res
+
     def _engine_order(self, query: str) -> list[str]:
-        alive = [e for e in SEARCH_WEB_ENGINES if self.engine_stats[e]["streak"] < ENGINE_MAX_CONSECUTIVE_FAILS]
+        alive = [e for e in SEARCH_WEB_ENGINES if traffic.available(f"web:{e}")]
         if not alive:
             return []
         shift = _stable_rank(query) % len(alive)
         return alive[shift:] + alive[:shift]
 
+    def _keyed_available(self) -> list[tuple[str, Callable]]:
+        return [(n, fn) for n, fn in self.keyed if traffic.available(n) and not traffic.quota_exhausted(n)]
+
+    def _web_available(self) -> bool:
+        return bool(self._keyed_available() or self._engine_order(""))
+
     async def _web_query(self, query: str, strict_empty: bool) -> tuple[bool, list[dict]]:
-        """Busca en varios motores hasta obtener resultados de ENGINES_PER_QUERY de ellos."""
+        """Busca la consulta en la web.
+
+        1) Una API con clave (pensadas para volumen): si responde, basta con ella.
+        2) Si no hay o están en pausa, buscadores gratuitos hasta obtener resultados de
+           ENGINES_PER_QUERY de ellos, saltando los que están en pausa global.
+        """
+        position = self._position(query)
+        for name, search in self._keyed_available():
+            async with self.web_sem:
+                await self._activity(
+                    f"Buscando en {_label(name)}...", stage="search", provider=name, fragment=query, position=position,
+                    log=f"Buscando en {_label(name)}: «{query[:70]}…»",
+                )
+                status, res = await self._attempt(lambda: search(query))
+            stats = self.keyed_stats.setdefault(name, {"ok": 0, "fail": 0, "skipped": 0})
+            if status in ("ok", "empty"):
+                stats["ok"] += 1
+                return True, list(res or [])
+            stats["fail" if status == "fail" else "skipped"] += 1
+            await self._announce_pause(name)
+
         collected: list[dict] = []
         engines_with_results = 0
         attempts = 0
         any_response = False
-        position = self._position(query)
         for engine in self._engine_order(query):
-            if engines_with_results >= ENGINES_PER_QUERY or attempts >= ENGINES_PER_QUERY + 3:
+            if engines_with_results >= ENGINES_PER_QUERY or attempts >= ENGINES_PER_QUERY + 2:
                 break
-            if self.engine_stats[engine]["streak"] >= ENGINE_MAX_CONSECUTIVE_FAILS:
+            name = f"web:{engine}"
+            if not traffic.available(name):
                 continue
             attempts += 1
             async with self.web_sem:
                 await self._activity(
-                    f"Buscando en {self._ENGINE_NAMES.get(engine, engine)}...",
-                    stage="search", provider=engine, fragment=query, position=position,
-                    log=f"Buscando en {self._ENGINE_NAMES.get(engine, engine)}: «{query[:70]}…»",
+                    f"Buscando en {_label(engine)}...", stage="search", provider=engine, fragment=query, position=position,
+                    log=f"Buscando en {_label(engine)}: «{query[:70]}…»",
                 )
-                try:
-                    res = await asyncio.wait_for(
-                        search_web_engine(query, engine, MAX_RESULTS_PER_QUERY, self.region), SEARCH_CALL_TIMEOUT
-                    )
-                except asyncio.TimeoutError:
-                    res = None
-                await asyncio.sleep(SEARCH_DELAY)
+                status, res = await self._attempt(
+                    lambda e=engine: search_web_engine(query, e, MAX_RESULTS_PER_QUERY, self.region))
             stats = self.engine_stats[engine]
-            if res:
+            if status == "ok":
                 stats["ok"] += 1
-                stats["streak"] = 0
                 engines_with_results += 1
                 any_response = True
                 collected.extend(res)
-            elif res is None or strict_empty:
-                stats["fail"] += 1
-                stats["streak"] += 1
-                if stats["streak"] == ENGINE_MAX_CONSECUTIVE_FAILS:
-                    await self._activity(f"{self._ENGINE_NAMES.get(engine, engine)} no responde; se omite.", stage="search",
-                                         provider=engine, log=f"{self._ENGINE_NAMES.get(engine, engine)} no responde: se deja de usar")
+            elif status == "empty" and not strict_empty:
+                any_response = True
+            elif status == "skipped":
+                stats["skipped"] += 1
             else:
-                any_response = True
-
-        for name, factory in (
-            ("Brave API", (lambda: search_brave_api(query, MAX_RESULTS_PER_QUERY, self.lang)) if BRAVE_API_KEY else None),
-            ("Google CSE", (lambda: search_google_cse(query, MAX_RESULTS_PER_QUERY)) if GOOGLE_API_KEY and GOOGLE_CSE_ID else None),
-        ):
-            if factory is None:
-                continue
-            async with self.api_sem:
-                try:
-                    res = await asyncio.wait_for(factory(), SEARCH_CALL_TIMEOUT)
-                except asyncio.TimeoutError:
-                    res = None
-            if res:
-                collected.extend(res)
-                any_response = True
+                stats["fail"] += 1
+                if status == "empty":
+                    # Sin resultados para una frase de 20 palabras suele ser un bloqueo encubierto.
+                    traffic.record(name, False, "sin resultados")
+                await self._announce_pause(name)
         return any_response, collected
 
-    async def _api_query(self, name: str, query: str, factory) -> list[dict]:
-        label = {"openalex": "OpenAlex", "crossref": "Crossref", "wikipedia": "Wikipedia"}.get(name, name)
+    async def _api_query(self, name: str, query: str, factory, label: str | None = None) -> list[dict]:
+        stats = self.api_stats.setdefault(name, {"ok": 0, "fail": 0, "skipped": 0})
+        if not traffic.available(name):
+            stats["skipped"] += 1
+            return []
+        label = label or _label(name)
         async with self.provider_sems.get(name, self.api_sem):
             await self._activity(
                 f"Consultando {label}...",
                 stage="search", provider=name, fragment=query, position=self._position(query),
                 log=f"Consultando {label}: {query[:70]}",
             )
-            try:
-                res = await asyncio.wait_for(factory(), SEARCH_CALL_TIMEOUT)
-            except asyncio.TimeoutError:
-                res = None
-            if name == "openalex":
-                await asyncio.sleep(0.25)
-        stats = self.api_stats.setdefault(name, {"ok": 0, "fail": 0})
-        if res is None:
+            status, res = await self._attempt(factory)
+        if status == "skipped":
+            stats["skipped"] += 1
+        elif status == "fail":
             stats["fail"] += 1
-            return []
-        stats["ok"] += 1
-        return res
+            await self._announce_pause(name)
+        else:
+            stats["ok"] += 1
+        return res or []
 
     async def _search_round(
         self,
@@ -386,14 +488,22 @@ class _Analysis:
         hi: int,
         label: str,
         strict_empty: bool,
+        phrase_queries: list[str] = (),
+        repo_queries: list[str] = (),
     ) -> list[str]:
         """Ejecuta una ronda de búsquedas con tiempo máximo; devuelve las consultas web fallidas.
 
-        Los resultados se incorporan en el orden de las consultas, no en el de llegada.
+        phrase_queries: frases exactas para Wikipedia. repo_queries: consultas para los
+        repositorios de tesis. Los resultados se incorporan en el orden de las consultas,
+        no en el de llegada.
         """
         jobs: list[tuple[str, str, asyncio.Task]] = []
         for q in web_queries:
             jobs.append(("web", q, asyncio.create_task(self._web_query(q, strict_empty))))
+        for q in phrase_queries:
+            self.wiki_phrased.add(q)
+            jobs.append(("api", q, asyncio.create_task(self._api_query(
+                "wikipedia", q, lambda q=q: search_wikipedia(q, self.lang, 2), label="Wikipedia (frase exacta)"))))
         for q in api_queries:
             if ENABLE_OPENALEX:
                 jobs.append(("api", q, asyncio.create_task(self._api_query("openalex", q, lambda q=q: search_openalex(q)))))
@@ -402,6 +512,10 @@ class _Analysis:
             if ENABLE_WIKIPEDIA:
                 jobs.append(("api", q, asyncio.create_task(
                     self._api_query("wikipedia", q, lambda q=q: search_wikipedia(q, self.lang)))))
+        for q in repo_queries:
+            for name in self.repositories:
+                jobs.append(("api", q, asyncio.create_task(
+                    self._api_query(name, q, lambda q=q, n=name: search_vufind(n, q, 4)))))
 
         async def on_done(done: int, total: int) -> None:
             self.pct = lo + (hi - lo) * done // max(1, total)
@@ -415,6 +529,8 @@ class _Analysis:
         failed: list[str] = []
         for kind, q, task in jobs:
             ok_task = task.done() and not task.cancelled() and task.exception() is None
+            if task.done() and not task.cancelled() and task.exception() is not None:
+                logger.warning("search job failed: %r", task.exception())
             result = task.result() if ok_task else None
             if kind == "web":
                 self.queried.add(q)
@@ -429,7 +545,93 @@ class _Analysis:
                 self._add_results(result)
         return failed
 
+    # ------------------------------------------------------------- fuentes conocidas
+    async def _known_sources(self) -> list[str]:
+        """Fuentes que no requieren buscar en internet: memoria del texto e índice local."""
+        remembered = await cache.aget_remembered_sources(self.text_hash)
+        self.local["remembered"] = len(remembered)
+        self._add_results(remembered)
+        urls = [normalize_url(r.get("url", "")) for r in remembered]
+
+        limits: dict[str, int] = {}
+        if ENABLE_LOCAL_INDEX:
+            limits["page"] = LOCAL_INDEX_MAX_CANDIDATES
+            limits["abstract"] = max(1, LOCAL_INDEX_MAX_CANDIDATES // 2)
+        if ENABLE_REPOSITORY:
+            limits["analysis"] = _REPOSITORY_DOC_CANDIDATES
+        if not limits:
+            return list(dict.fromkeys(u for u in urls if u))
+
+        await self._activity("Buscando en el índice de fuentes de la plataforma...", stage="index",
+                             log="Buscando en el índice de fuentes ya verificadas")
+        try:
+            hits = await traffic.run_in("db", source_index.find_candidates, self.doc.text, limits,
+                                        {self.analysis_id} if self.analysis_id else set())
+        except Exception as exc:
+            logger.warning("local index lookup failed: %s", exc)
+            hits = []
+        self.local["candidates"] = len(hits)
+
+        analysis_ids: list[str] = []
+        for hit in hits:
+            url = normalize_url(hit["ref"]) if hit["kind"] != "analysis" else ""
+            if hit["kind"] == "page" and url:
+                self._add_results([{"url": url, "title": hit["title"], "provider": LOCAL_PROVIDER}])
+                urls.append(url)
+            elif hit["kind"] == "abstract" and url:
+                text = await cache.aget_page(source_index.ABSTRACT_PREFIX + hit["ref"])
+                if text:
+                    self._add_results([{"url": url, "title": hit["title"], "snippet": text[:300], "content": text,
+                                        "provider": LOCAL_PROVIDER}])
+                    self.candidates[url].academic = True
+                    urls.append(url)
+            elif hit["kind"] == "analysis":
+                analysis_ids.append(hit["ref"])
+        if analysis_ids:
+            urls += await self._load_previous_documents(analysis_ids)
+        if hits:
+            await self._activity(f"El índice de la plataforma sugiere {len(hits)} fuentes ya conocidas",
+                                 stage="index", total=len(hits),
+                                 log=f"Índice local: {len(hits)} fuentes conocidas comparten frases con el texto")
+        return list(dict.fromkeys(u for u in urls if u))
+
+    async def _load_previous_documents(self, ids: list[str]) -> list[str]:
+        """Documentos analizados antes (ENABLE_REPOSITORY) que comparten frases con este."""
+        try:
+            docs = await traffic.run_in("db", source_index.load_analyses, ids)
+        except Exception as exc:
+            logger.warning("repository load failed: %s", exc)
+            return []
+
+        def same_text(text: str) -> bool:
+            return text_fingerprint(strip_bibliography(text)[0]) == self.text_hash
+
+        urls: list[str] = []
+        for doc_id in ids:  # en el orden del índice (más frases en común primero)
+            d = docs.get(doc_id)
+            if not d or not d["text"] or await asyncio.to_thread(same_text, d["text"]):
+                continue  # el mismo documento analizado antes no es plagio de sí mismo
+            url = f"repositorio:{doc_id}"
+            date = d["created_at"].strftime("%d/%m/%Y") if d["created_at"] else ""
+            cand = self.candidates.setdefault(url, Candidate(url=url))
+            cand.title = f"Documento analizado previamente: {d['title'] or 'sin título'} {date}".strip()
+            cand.provided_content = d["text"]
+            cand.providers.add("repositorio")
+            urls.append(url)
+        self.local["repository"] = len(urls)
+        return urls
+
     # ------------------------------------------------------------- descarga y comparación
+    def _schedule_index(self, cand: Candidate, text: str | None) -> None:
+        """Agrega lo descargado al índice local (en segundo plano) para futuros análisis."""
+        if not ENABLE_LOCAL_INDEX or LOCAL_PROVIDER in cand.providers or cand.url.startswith("repositorio:"):
+            return
+        if text and len(text) >= source_index.MIN_INDEX_CHARS:
+            traffic.background(source_index.add_document, "page", cand.url, cand.title or "", text)
+        elif (cand.provided_content and cand.providers & _ABSTRACT_PROVIDERS
+              and len(cand.provided_content) >= source_index.MIN_INDEX_CHARS):
+            traffic.background(source_index.index_abstract, cand.url, cand.title or "", cand.provided_content)
+
     async def _fetch_and_compare(self, urls: list[str], lo: int, hi: int, label: str) -> None:
         """Descarga cada fuente y la compara con el documento (en un hilo aparte para no bloquear)."""
         total = len(urls)
@@ -450,6 +652,9 @@ class _Analysis:
                         text = await asyncio.wait_for(fetch_page_text(url), FETCH_CALL_TIMEOUT)
                     except (asyncio.TimeoutError, Exception):
                         text = None
+            elif url.startswith("repositorio:"):
+                await self._activity("Comparando con documentos previos", stage="repository", title=cand.title,
+                                     log=f"Repositorio: {cand.title}"[:120])
             cand.content = text
             cand.fetch_failed = cand.needs_fetch and text is None
             source_text = self._source_text(cand)
@@ -459,6 +664,7 @@ class _Analysis:
             async with self.compare_sem:
                 match = await asyncio.to_thread(compare, self.doc, url, cand.title or url, source_text)
             self.matches[url] = match
+            self._schedule_index(cand, text)
             if match.covered_words:
                 share = round(len(match.covered_words) * 100 / max(1, len(self.doc.tokens)), 1)
                 await self._activity(
@@ -500,62 +706,70 @@ class _Analysis:
 
     def _to_fetch(self) -> list[str]:
         ordered = sorted(self.candidates.values(), key=lambda c: (-c.hits, c.url))
-        selected = [c.url for c in ordered[:MAX_SOURCES_TO_CHECK]]
+        top = ordered[:MAX_SOURCES_TO_CHECK]
+        # Tesis y artículos abiertos: se descarga el texto completo (vía su PDF) de los más
+        # citados por las búsquedas; del resto se compara el resumen.
+        for c in top:
+            if self.fulltext_used >= MAX_REPOSITORY_FULLTEXT:
+                break
+            if (c.url not in self.matches and c.provided_content and not c.fulltext
+                    and c.providers & _FULLTEXT_PROVIDERS):
+                c.fulltext = True
+                self.fulltext_used += 1
+        selected = [c.url for c in top]
         # Las fuentes con texto entregado por una API no cuestan descargas: entran todas.
         selected += [c.url for c in ordered[MAX_SOURCES_TO_CHECK:] if not c.needs_fetch]
         return [u for u in selected if u not in self.matches]
-
-    # ------------------------------------------------------------- repositorio interno
-    async def _compare_repository(self) -> int:
-        try:
-            from models.database import Analysis, SessionLocal
-            with SessionLocal() as db:
-                query = db.query(Analysis.id, Analysis.title, Analysis.original_text, Analysis.created_at).filter(
-                    Analysis.status == "completed"
-                )
-                if self.analysis_id:
-                    query = query.filter(Analysis.id != self.analysis_id)
-                rows = query.order_by(Analysis.created_at.desc()).limit(REPOSITORY_MAX_DOCS).all()
-        except Exception as exc:
-            logger.warning("repository query failed: %s", exc)
-            return 0
-        checked = 0
-        for row_id, title, text, created in rows:
-            if time.monotonic() > self.deadline:
-                break
-            if not text or text_fingerprint(strip_bibliography(text)[0]) == self.text_hash:
-                continue  # el mismo documento analizado antes no es plagio de sí mismo
-            checked += 1
-            url = f"repositorio:{row_id}"
-            date = created.strftime("%d/%m/%Y") if created else ""
-            cand = self.candidates.setdefault(url, Candidate(url=url))
-            cand.title = f"Documento analizado previamente: {title or 'sin título'} {date}".strip()
-            cand.provided_content = text
-            cand.providers.add("repositorio")
-            await self._activity(f"Comparando con documentos previos ({checked})", stage="repository",
-                                 title=cand.title, log=f"Repositorio: {cand.title}"[:120])
-            self.matches[url] = await asyncio.to_thread(compare, self.doc, url, cand.title, text)
-        return checked
 
     # ------------------------------------------------------------- pasadas
     async def run(self) -> PlagiarismReport:
         doc = self.doc
         searchable = [i for i in range(len(doc.sentences)) if self._sentence_ok(i)]
+        self.searchable_count = len(searchable)
         score = lambda i: len(doc.sentence_stems[i])  # noqa: E731
 
-        remembered = cache.get_remembered_sources(self.text_hash)
-        self._add_results(remembered)
-
-        # Pasada 1
+        # Pasada 1a: fuentes conocidas, sin consultas externas.
         self.current_pass, self.pct = 1, 10
-        await self._activity("Pasada 1/4: búsqueda en buscadores web y bases académicas...", stage="pass",
+        await self._activity("Pasada 1/4: revisando fuentes que la plataforma ya conoce...", stage="pass",
                              log=f"Pasada 1: {len(searchable)} oraciones del documento se pueden investigar")
-        web_q = list(dict.fromkeys(
-            self._register_query(self._broad_query(i), i) for i in _spread_pick(searchable, MAX_QUERIES_PASS1, score)))
-        api_picks = _spread_pick(searchable, MAX_API_QUERIES, score)
-        api_q = list(dict.fromkeys(q for q in (self._register_query(self._keyword_query(i), i) for i in api_picks) if q))
-        failed = await self._search_round(web_q, api_q, 10, 28, "Pasada 1/4", strict_empty=True)
-        self.passes.append({"pass": 1, "web_queries": len(web_q), "api_queries": len(api_q), "failed": len(failed)})
+        known = await self._known_sources()
+        if known:
+            await self._fetch_and_compare(known, 10, 14, "Fuentes conocidas")
+        covered = self._covered()
+        pending = [i for i in searchable if self._sentence_coverage(i, covered) < 0.3]
+        self.pending_after_local = len(pending)
+
+        # Pasada 1b: solo lo que sigue sin fuente se busca fuera.
+        self.pct = 14
+        web_q: list[str] = []
+        api_q: list[str] = []
+        phrase_q: list[str] = []
+        repo_q: list[str] = []
+        failed: list[str] = []
+        if pending:
+            if len(pending) < len(searchable):
+                await self._activity(
+                    f"{len(searchable) - len(pending)} oraciones ya tienen fuente; se buscan las otras {len(pending)}",
+                    stage="pass", log=f"Fuentes conocidas cubren {len(searchable) - len(pending)} oraciones")
+            await self._activity("Pasada 1/4: búsqueda en internet, bases académicas y repositorios...", stage="pass",
+                                 log=f"Pasada 1: búsqueda externa de {len(pending)} oraciones")
+            web_q = list(dict.fromkeys(
+                self._register_query(self._broad_query(i), i) for i in _spread_pick(pending, MAX_QUERIES_PASS1, score)))
+            api_q = list(dict.fromkeys(q for q in (self._register_query(self._keyword_query(i), i)
+                                                   for i in _spread_pick(pending, MAX_API_QUERIES, score)) if q))
+            if ENABLE_WIKIPEDIA:
+                phrase_q = list(dict.fromkeys(self._register_query(self._exact_query(i), i)
+                                              for i in _spread_pick(pending, MAX_WIKI_PHRASE_QUERIES, score)))
+            if self.repositories:
+                repo_q = list(dict.fromkeys(q for q in (self._register_query(self._repo_query(i), i)
+                                                        for i in _spread_pick(pending, MAX_REPOSITORY_QUERIES, score)) if q))
+            failed = await self._search_round(web_q, api_q, 14, 28, "Pasada 1/4", strict_empty=True,
+                                              phrase_queries=phrase_q, repo_queries=repo_q)
+        else:
+            await self._activity("Todo el texto coincide con fuentes ya conocidas: no hace falta buscar en internet.",
+                                 stage="pass", log="Pasada 1: todo el texto tiene fuente conocida")
+        self.passes.append({"pass": 1, "known_sources": len(known), "web_queries": len(web_q), "api_queries": len(api_q),
+                            "wikipedia_phrases": len(phrase_q), "repository_queries": len(repo_q), "failed": len(failed)})
 
         # Pasada 2
         self.current_pass, self.pct = 2, 28
@@ -563,9 +777,10 @@ class _Analysis:
         for attempt in range(1, 3):
             if not failed or self.deadline - time.monotonic() < 30:
                 break
-            if not self._engine_order(failed[0]):
-                for st in self.engine_stats.values():  # todos caídos: se les da otra oportunidad
-                    st["streak"] = 0
+            if not self._web_available():
+                await self._activity("Los buscadores están en pausa por bloqueos; se omiten los reintentos.",
+                                     stage="pass", log="Pasada 2: buscadores en pausa, sin reintentos")
+                break
             await self._activity(f"Pasada 2/4: reintentando {len(failed)} búsquedas (intento {attempt})...",
                                  stage="pass", log=f"Pasada 2: reintento {attempt} de {len(failed)} búsquedas")
             await asyncio.sleep(2.0 * attempt)
@@ -581,25 +796,31 @@ class _Analysis:
 
         # Pasada 3: oraciones aún sin fuente.
         self.current_pass, self.pct = 3, 50
-        web_q, api_q3 = [], []
+        web_q, api_q3, phrase_q3, repo_q3 = [], [], [], []
         before = len(self.candidates)
         if self.deadline - time.monotonic() > 30:
             covered = self._covered()
             uncovered = [i for i in searchable if self._sentence_coverage(i, covered) < 0.3]
             picks = _spread_pick(uncovered, MAX_QUERIES_PASS3, score)
-            web_q = [q for q in dict.fromkeys(self._register_query(self._exact_query(i), i) for i in picks)
-                     if q not in self.queried]
+            exact = [self._register_query(self._exact_query(i), i) for i in picks]
+            web_q = [q for q in dict.fromkeys(exact) if q not in self.queried]
             api_q3 = [q for q in dict.fromkeys(self._register_query(self._keyword_query(i), i)
                                                for i in picks[: max(0, MAX_API_QUERIES // 2)]) if q and q not in api_q]
-            if web_q or api_q3:
+            if ENABLE_WIKIPEDIA:
+                phrase_q3 = [q for q in dict.fromkeys(exact) if q not in self.wiki_phrased][: MAX_WIKI_PHRASE_QUERIES // 2]
+            if self.repositories:
+                repo_q3 = list(dict.fromkeys(exact))[: max(0, MAX_REPOSITORY_QUERIES // 2)]
+            if web_q or api_q3 or phrase_q3 or repo_q3:
                 await self._activity("Pasada 3/4: búsqueda dirigida de frases exactas...", stage="pass",
                                      log=f"Pasada 3: {len(uncovered)} oraciones aún sin fuente")
-                await self._search_round(web_q, api_q3, 50, 58, "Pasada 3/4", strict_empty=False)
+                await self._search_round(web_q, api_q3, 50, 58, "Pasada 3/4", strict_empty=False,
+                                         phrase_queries=phrase_q3, repo_queries=repo_q3)
                 await self._fetch_and_compare(self._to_fetch(), 58, 64, "Verificando nuevas fuentes")
         else:
             await self._activity("Tiempo máximo alcanzado: se omite la pasada 3.", stage="pass",
                                  log="Pasada 3 omitida por tiempo")
         self.passes.append({"pass": 3, "web_queries": len(web_q), "api_queries": len(api_q3),
+                            "wikipedia_phrases": len(phrase_q3), "repository_queries": len(repo_q3),
                             "new_sources": len(self.candidates) - before})
 
         # Pasada 4: verificación.
@@ -609,28 +830,34 @@ class _Analysis:
         if retry and self.deadline - time.monotonic() > 20:
             await asyncio.sleep(1.0)
             await self._fetch_and_compare(retry, 64, 68, "Pasada 4/4")
-        repo_checked = await self._compare_repository() if ENABLE_REPOSITORY else 0
-        self.passes.append({"pass": 4, "refetched": len(retry), "remembered_sources": len(remembered),
-                            "repository_docs": repo_checked})
+        self.passes.append({"pass": 4, "refetched": len(retry), "remembered_sources": self.local["remembered"],
+                            "local_index_sources": self.local["candidates"], "repository_docs": self.local["repository"]})
         self.pct = 70
         await self._activity("Calculando similitud global...", stage="scoring", log="Calculando similitud global")
-        return self._report()
+        report = self._report()
+        await cache.aremember_sources(
+            self.text_hash,
+            [{"url": s["url"], "title": s["title"], "snippet": s["snippet"]}
+             for s in report.sources if not s["url"].startswith("repositorio:")],
+        )
+        return report
 
     # ------------------------------------------------------------- resultado
     def _reliability(self) -> tuple[str, str]:
         api_ok = sum(s["ok"] for s in self.api_stats.values())
-        if self.web_queries_total == 0:
-            ratio = 0.0
-        else:
-            ratio = self.web_queries_ok / self.web_queries_total
+        busy_note = " Hay mucha demanda en este momento: algunas búsquedas se omitieron." if self.busy else ""
+        if self.web_queries_total == 0 and self.searchable_count and self.pending_after_local == 0:
+            return "alta", ("Todo el texto coincide con fuentes que la plataforma ya había verificado; "
+                            "no hizo falta buscar en internet.")
+        ratio = self.web_queries_ok / self.web_queries_total if self.web_queries_total else 0.0
         if ratio >= 0.7:
             return "alta", "Los buscadores respondieron a la mayoría de las consultas."
         if ratio >= 0.35:
-            return "media", "Algunos buscadores no respondieron; podrían faltar fuentes."
+            return "media", "Algunos buscadores no respondieron; podrían faltar fuentes." + busy_note
         if api_ok:
-            return "baja", ("Los buscadores web no respondieron; solo se revisaron bases académicas y Wikipedia. "
-                            "El porcentaje puede estar subestimado.")
-        return "baja", "No se pudo consultar ninguna fuente externa. El porcentaje no es confiable."
+            return "baja", ("Los buscadores web no respondieron; solo se revisaron bases académicas, repositorios, "
+                            "Wikipedia y fuentes ya conocidas. El porcentaje puede estar subestimado." + busy_note)
+        return "baja", "No se pudo consultar ninguna fuente externa. El porcentaje no es confiable." + busy_note
 
     def _report(self) -> PlagiarismReport:
         total = max(1, len(self.doc.tokens))
@@ -675,11 +902,6 @@ class _Analysis:
                 "verified_full_text": bool(cand and (len(cand.content or "") >= 400 or len(cand.provided_content) >= 400)),
             })
 
-        cache.remember_sources(
-            self.text_hash,
-            [{"url": s["url"], "title": s["title"], "snippet": s["snippet"]} for s in sources if not s["url"].startswith("repositorio:")],
-        )
-
         para_all -= exact_all
         quoted_all -= exact_all | para_all
         flagged = [s for s in sources if s["similarity"] >= SOURCE_FLAG_COVERAGE]
@@ -709,8 +931,12 @@ class _Analysis:
                 "web_queries": self.web_queries_total,
                 "web_queries_ok": self.web_queries_ok,
                 "engines": {e: {"ok": s["ok"], "fail": s["fail"]} for e, s in self.engine_stats.items()},
+                "keyed": self.keyed_stats,
                 "apis": self.api_stats,
                 "candidates": len(self.candidates),
+                "local_index": self.local["candidates"],
+                "remembered": self.local["remembered"],
+                "busy_skipped": self.busy,
             },
             "search_passes": self.passes,
             "text_hash": self.text_hash,
@@ -723,4 +949,6 @@ async def run_plagiarism_check(
     progress: ProgressFn | None = None,
     analysis_id: str | None = None,
 ) -> PlagiarismReport:
-    return await _Analysis(text, progress or _noop, analysis_id).run()
+    # Preparar el documento (tokenizar, dividir en oraciones) usa CPU: en un hilo aparte.
+    analysis = await asyncio.to_thread(_Analysis, text, progress or _noop, analysis_id)
+    return await analysis.run()

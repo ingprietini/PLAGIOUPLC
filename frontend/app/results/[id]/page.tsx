@@ -2,16 +2,11 @@
 
 import { useEffect, useState, useCallback, memo } from "react"
 import { useParams, useRouter } from "next/navigation"
-import dynamic from "next/dynamic"
 import { getAnalysis, getAnalysisReportDocxUrl, getAnalysisReportPdfUrl } from "@/lib/api"
 import { ResultsDashboard } from "@/components/ResultsDashboard"
 import { CardSkeleton, StatsSkeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
 import type { AnalysisResult } from "@/types"
-
-const ApaFormatter = dynamic(() => import("@/components/ApaFormatter").then((m) => m.ApaFormatter), {
-  loading: () => <div className="h-64 skeleton-pulse rounded-xl bg-gray-100" />,
-})
 
 const ExecutiveSummary = memo(function ExecutiveSummary({
   result,
@@ -57,8 +52,8 @@ const ExecutiveSummary = memo(function ExecutiveSummary({
         {sources.length > 0 && (
           <p>
             <span className="font-medium text-yellow-700">Recomendación:</span>{" "}
-            Revisa las fuentes detectadas y asegúrate de citarlas correctamente usando
-            el formato APA, MLA o Chicago disponible en esta página.
+            Revisa las fuentes detectadas y asegúrate de citarlas correctamente o de
+            reformular con tus propias palabras los fragmentos coincidentes.
           </p>
         )}
       </div>
@@ -163,15 +158,17 @@ export default function ResultsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const fetchResults = useCallback(async (id: string) => {
+  const fetchResults = useCallback(async (id: string): Promise<AnalysisResult | null> => {
     try {
       const data = await getAnalysis(id)
       setResult(data)
       setLoading(false)
       setError(null)
+      return data
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al cargar resultados")
       setLoading(false)
+      return null
     }
   }, [])
 
@@ -179,13 +176,22 @@ export default function ResultsPage() {
     const id = params.id as string
     if (!id) return
 
-    fetchResults(id)
+    // Consulta cada 3 s solo mientras el análisis no termina: con muchos usuarios, cada
+    // pestaña abierta consultando para siempre cargaba el servidor sin necesidad.
+    let stopped = false
+    let timer: number | undefined
+    const tick = async () => {
+      const data = await fetchResults(id)
+      if (stopped) return
+      if (data && (data.status === "completed" || data.status === "failed")) return
+      timer = window.setTimeout(tick, 3000)
+    }
+    tick()
 
-    const interval = setInterval(() => {
-      fetchResults(id)
-    }, 3000)
-
-    return () => clearInterval(interval)
+    return () => {
+      stopped = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
   }, [params.id, fetchResults])
 
   if (loading && !result) return <LoadingView />
@@ -234,10 +240,7 @@ export default function ResultsPage() {
         <div className="space-y-8">
           <ResultsDashboard result={result} />
 
-          <div className="grid gap-6 lg:grid-cols-2">
-            <ApaFormatter />
-            <ExecutiveSummary result={result} />
-          </div>
+          <ExecutiveSummary result={result} />
         </div>
       )}
     </div>
