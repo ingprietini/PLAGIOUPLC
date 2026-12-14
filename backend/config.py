@@ -1,6 +1,18 @@
 import os
+from pathlib import Path
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/antiplagio.db")
+from dotenv import load_dotenv
+
+# En desarrollo lee backend/.env. No pisa variables ya definidas, así que en Vercel
+# mandan las del panel del proyecto.
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+# Las integraciones de Postgres de Vercel (Neon, Supabase) exponen DATABASE_URL o POSTGRES_URL.
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or "sqlite:///./data/antiplagio.db"
+)
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 GOOGLE_CSE_ID = os.getenv("GOOGLE_CSE_ID", "")
 MAX_WORD_LIMIT = 100000

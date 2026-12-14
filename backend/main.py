@@ -601,6 +601,11 @@ async def websocket_analyze(websocket: WebSocket, analysis_id: str):
             await websocket.close()
             return
 
+        # Leer antes del commit: después el objeto queda expirado y volver a leerlo abriría
+        # una transacción que en Postgres quedaría abierta durante toda la búsqueda web.
+        text = analysis.original_text
+        word_count = analysis.word_count
+
         analysis.status = "processing"
         analysis.progress = 0
         db.commit()
@@ -611,8 +616,6 @@ async def websocket_analyze(websocket: WebSocket, analysis_id: str):
             "progress": 0,
             "message": "Iniciando análisis...",
         })
-
-        text = analysis.original_text
 
         await websocket.send_json({
             "type": "progress",
@@ -765,7 +768,7 @@ async def websocket_analyze(websocket: WebSocket, analysis_id: str):
             sources=sources_to_save,
             readability=readability,
             ai_detection=ai_detection,
-            word_count=analysis.word_count,
+            word_count=word_count,
             similarity_threshold=SIMILARITY_THRESHOLD,
             sources_checked=len(normalized_sources),
         )

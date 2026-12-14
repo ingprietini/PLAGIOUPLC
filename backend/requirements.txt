@@ -6,6 +6,8 @@ scikit-learn
 numpy
 scipy
 sqlalchemy
+psycopg[binary]
+python-dotenv
 aiofiles
 python-multipart
 pydantic

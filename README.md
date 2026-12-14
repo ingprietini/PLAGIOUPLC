@@ -26,7 +26,7 @@ Detector de plagio inteligente para textos largos (hasta 100,000 palabras). Anal
 |---|---|
 | Frontend | Next.js 14 (App Router, React, TypeScript, Tailwind CSS) |
 | Backend | Python 3.14+ — FastAPI, SQLAlchemy, scikit-learn |
-| Base de datos | SQLite |
+| Base de datos | SQLite (desarrollo local) · Postgres con psycopg 3 (producción) |
 | Búsqueda web | DuckDuckGo (gratis, sin API key) o Google Custom Search |
 | Detección de IA | lmscan — análisis estadístico offline (25 features, 9 LLMs) |
 | Archivos | pdfplumber (PDF), python-docx (DOCX/DOC), zipfile+xml (ODT) |
@@ -107,7 +107,7 @@ y backend en terminales separadas con los comandos anteriores.
 │  └───────────────────────────────────────────────────────────┘  │
 │                           │                                      │
 │  ┌────────────────────────┴──────────────────────────────────┐  │
-│  │  SQLite (SQLAlchemy)                                      │  │
+│  │  SQLite local / Postgres en producción (SQLAlchemy)       │  │
 │  │  analyses │ sources │ suggestions                         │  │
 │  └───────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────┘
@@ -436,7 +436,8 @@ Cada sugerencia incluye un **ejemplo mejorado** generado automáticamente a part
 
 ### Variables de entorno
 
-Crear `backend/.env` (opcional, todo tiene defaults):
+Crear `backend/.env` (opcional, todo tiene defaults). El backend lo carga al arrancar;
+las variables ya definidas en el entorno del proceso tienen prioridad:
 
 ```
 # Motor de búsqueda (default: duckduckgo)
@@ -444,13 +445,15 @@ SEARCH_ENGINE=google
 GOOGLE_API_KEY=tu_api_key
 GOOGLE_CSE_ID=tu_cse_id
 
-# Base de datos
+# Base de datos: SQLite local o Postgres
 DATABASE_URL=sqlite:///./data/antiplagio.db
+# DATABASE_URL=postgresql://usuario:contraseña@host:5432/antiplagio?sslmode=require
 ```
 
 | Variable | Default | Descripción |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///./data/antiplagio.db` | Ruta de la base de datos SQLite |
+| `DATABASE_URL` | `sqlite:///./data/antiplagio.db` | URL de la base de datos: `sqlite:///...` o `postgres://` / `postgresql://...` |
+| `POSTGRES_URL` | — | Alternativa a `DATABASE_URL`, usada solo si esta no está definida. Es el nombre que exponen las integraciones de Postgres de Vercel |
 | `SEARCH_ENGINE` | `duckduckgo` | Motor: `duckduckgo` o `google` |
 | `GOOGLE_API_KEY` | — | API key de Google Custom Search |
 | `GOOGLE_CSE_ID` | — | ID del motor de Google |
@@ -459,9 +462,33 @@ DATABASE_URL=sqlite:///./data/antiplagio.db
 | `MAX_KEY_PHRASES_PER_CHUNK` | `4` | Máximo de frases clave por fragmento |
 | `MAX_RESULTS_PER_QUERY` | `5` | Resultados pedidos al buscador por consulta |
 
-`SEARCH_ENGINE`, `GOOGLE_API_KEY` y `GOOGLE_CSE_ID` pueden definirse en
-`backend/.env` o en el entorno del proceso. Google Custom Search requiere credenciales;
-DuckDuckGo es el valor predeterminado.
+Todas pueden definirse en `backend/.env` o en el entorno del proceso. Google Custom
+Search requiere credenciales; DuckDuckGo es el valor predeterminado.
+
+### Base de datos en producción (Vercel)
+
+SQLite no funciona en Vercel: el disco es de solo lectura y cada instancia de la función
+tendría su propio archivo, así que un análisis creado en una petición no existiría en la
+siguiente. Si el backend detecta que corre en Vercel con SQLite, se detiene al arrancar
+con un mensaje explicativo.
+
+1. En el proyecto de Vercel, conecta una base Postgres desde **Storage → Marketplace**
+   (por ejemplo Neon o Supabase). La integración define `DATABASE_URL` o `POSTGRES_URL`
+   automáticamente. También puedes definir `DATABASE_URL` a mano con cualquier Postgres.
+2. Vuelve a desplegar. Las tablas se crean solas al arrancar el backend; no hay
+   migraciones que correr.
+
+Detalles que el backend resuelve solo:
+
+- Acepta `postgres://` y `postgresql://` y usa el driver psycopg 3 (`psycopg[binary]`).
+- Funciona con URLs de pooler (PgBouncer de Supabase, `-pooler` de Neon): desactiva los
+  prepared statements automáticos e ignora los parámetros `supa` y `pgbouncer` que
+  agregan algunas integraciones.
+- Usa una conexión por petición (`NullPool`), lo recomendado en serverless.
+- Elimina los caracteres NUL (`\x00`) antes de guardar, porque Postgres los rechaza y son
+  frecuentes en texto extraído de PDFs.
+
+Para probar Postgres en local, pon la URL en `backend/.env` como `DATABASE_URL`.
 
 ### Parámetros de detección (en `config.py`)
 
@@ -483,6 +510,8 @@ DuckDuckGo es el valor predeterminado.
 |---|---|---|
 | `table X has no column named Y` | La DB fue creada con un esquema anterior | Verifica qué base de datos está usando `DATABASE_URL` y aplica la migración correspondiente antes de borrar datos. Las métricas nuevas de fuente se guardan en el campo JSON existente, sin requerir columnas nuevas. |
 | `PendingRollbackError` | Una transacción falló y no se hizo rollback | El servidor ya maneja esto automáticamente con `db.rollback()` |
+| `SQLite no funciona en Vercel` al desplegar | No hay `DATABASE_URL` ni `POSTGRES_URL` configuradas en Vercel | Conecta una base Postgres al proyecto (ver [Base de datos en producción](#base-de-datos-en-producción-vercel)) y vuelve a desplegar |
+| `No module named 'psycopg'` | Dependencias del backend desactualizadas | `python -m pip install -r backend/requirements.txt` |
 | Búsqueda web lenta | DuckDuckGo puede rate-limit | Esperar unos minutos, o configurar Google Custom Search |
 | WebSocket se cierra sin mensajes | Timeout en búsqueda web | Cada consulta tiene timeout de 15s; las que exceden se saltan |
 | `uvicorn` no encontrado | Python Scripts no está en PATH | Usar `$env:PATH = "...;$env:PATH"` o la ruta absoluta |
@@ -539,7 +568,8 @@ PageAntiplagio/
 
 La base de datos por defecto se configura en `backend/config.py` como
 `sqlite:///./data/antiplagio.db`; la ruta relativa se resuelve desde el directorio
-de ejecución del backend.
+de ejecución del backend. En producción se usa Postgres mediante `DATABASE_URL` o
+`POSTGRES_URL`.
 
 ---
 
