@@ -6,7 +6,12 @@ try:
 except ImportError:
     pass
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/antiplagio.db")
+# DATABASE_URL tiene prioridad; POSTGRES_URL es el nombre que usan algunas integraciones (Neon, Supabase).
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or "sqlite:///./data/antiplagio.db"
+)
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 GOOGLE_CSE_ID = os.getenv("GOOGLE_CSE_ID", "")
 MAX_WORD_LIMIT = 100000

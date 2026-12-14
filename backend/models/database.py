@@ -1,23 +1,43 @@
 import uuid
 import os
+import logging
 from datetime import datetime
 from contextlib import asynccontextmanager
 from sqlalchemy import create_engine, Column, String, Text, Float, Integer, DateTime, ForeignKey, JSON
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 from sqlalchemy.pool import NullPool
+from sqlalchemy.types import TypeDecorator
 from config import DATABASE_URL
 
-_db_url = DATABASE_URL
-if _db_url.startswith("postgres://"):
+logger = logging.getLogger("antiplagio")
+
+# Parámetros que algunos proveedores agregan a la URL pero que libpq no reconoce
+# (por ejemplo "supa" en la integración de Supabase con Vercel, o "pgbouncer" de Prisma).
+_NON_LIBPQ_QUERY_PARAMS = ("supa", "pgbouncer")
+
+_db_url = make_url(DATABASE_URL)
+if _db_url.drivername == "postgres":
     # Render/Heroku entregan "postgres://", SQLAlchemy necesita "postgresql://".
-    _db_url = "postgresql://" + _db_url[len("postgres://"):]
-_is_sqlite = _db_url.startswith("sqlite")
+    _db_url = _db_url.set(drivername="postgresql")
+_is_sqlite = _db_url.get_backend_name() == "sqlite"
 
 if _is_sqlite:
-    db_dir = os.path.dirname(_db_url.replace("sqlite:///", ""))
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
+    if os.getenv("RENDER") or os.getenv("VERCEL"):
+        logger.warning(
+            "Usando SQLite en un servidor con disco efímero: los análisis y la caché se "
+            "pierden en cada reinicio o despliegue. Configura DATABASE_URL con Postgres."
+        )
+    db_path = _db_url.database
+    if db_path and db_path != ":memory:":
+        db_dir = os.path.dirname(db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+else:
+    _db_url = _db_url.difference_update_query(_NON_LIBPQ_QUERY_PARAMS)
 
+# NullPool: cada sesión abre y cierra su conexión; evita conexiones colgadas y funciona
+# bien detrás de un pooler externo (Neon, Supabase).
 engine = create_engine(
     _db_url,
     connect_args={"check_same_thread": False} if _is_sqlite else {},
@@ -28,16 +48,39 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 Base = declarative_base()
 
 
+class _NulSafeMixin:
+    """Quita los caracteres NUL (\\x00) antes de guardar.
+
+    Postgres rechaza NUL en columnas de texto (SQLite sí los acepta), y aparecen con
+    frecuencia en texto extraído de PDFs o de páginas web.
+    """
+
+    def process_bind_param(self, value, dialect):
+        if isinstance(value, str) and "\x00" in value:
+            return value.replace("\x00", "")
+        return value
+
+
+class SafeString(_NulSafeMixin, TypeDecorator):
+    impl = String
+    cache_ok = True  # SQLAlchemy lo exige en la propia clase
+
+
+class SafeText(_NulSafeMixin, TypeDecorator):
+    impl = Text
+    cache_ok = True
+
+
 class Analysis(Base):
     __tablename__ = "analyses"
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    title = Column(String, nullable=True)
-    original_text = Column(Text, nullable=False)
+    title = Column(SafeString, nullable=True)
+    original_text = Column(SafeText, nullable=False)
     word_count = Column(Integer, default=0)
     status = Column(String, default="pending")
     progress = Column(Integer, default=0)
-    error = Column(Text, nullable=True)
+    error = Column(SafeText, nullable=True)
     stats = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
@@ -51,11 +94,11 @@ class Source(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     analysis_id = Column(String, ForeignKey("analyses.id"), nullable=False)
-    url = Column(Text, nullable=False)
-    title = Column(String, nullable=True)
+    url = Column(SafeText, nullable=False)
+    title = Column(SafeString, nullable=True)
     similarity = Column(Float, default=0.0)
-    matched_text = Column(Text, nullable=True)
-    source_snippet = Column(Text, nullable=True)
+    matched_text = Column(SafeText, nullable=True)
+    source_snippet = Column(SafeText, nullable=True)
 
     analysis = relationship("Analysis", back_populates="sources")
 
@@ -67,10 +110,10 @@ class Suggestion(Base):
     analysis_id = Column(String, ForeignKey("analyses.id"), nullable=False)
     type = Column(String, nullable=False)
     severity = Column(String, default="medium")
-    original_text = Column(Text, nullable=True)
-    suggestion_text = Column(Text, nullable=False)
-    explanation = Column(Text, nullable=True)
-    improved_example = Column(Text, nullable=True)
+    original_text = Column(SafeText, nullable=True)
+    suggestion_text = Column(SafeText, nullable=False)
+    explanation = Column(SafeText, nullable=True)
+    improved_example = Column(SafeText, nullable=True)
     position_start = Column(Integer, nullable=True)
     position_end = Column(Integer, nullable=True)
 
@@ -83,7 +126,7 @@ class SearchCache(Base):
     __tablename__ = "search_cache"
 
     key = Column(String(64), primary_key=True)  # sha256(motor + consulta normalizada)
-    query = Column(Text, nullable=False)
+    query = Column(SafeText, nullable=False)
     results = Column(JSON, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -94,8 +137,8 @@ class PageCache(Base):
     __tablename__ = "page_cache"
 
     key = Column(String(64), primary_key=True)  # sha256(url)
-    url = Column(Text, nullable=False)
-    content = Column(Text, nullable=False)
+    url = Column(SafeText, nullable=False)
+    content = Column(SafeText, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -110,6 +153,11 @@ class TextSourceMemory(Base):
 
 
 def init_db():
+    logger.info(
+        "Base de datos: %s (%s)",
+        engine.url.get_backend_name(),
+        engine.url.host or engine.url.database,
+    )
     Base.metadata.create_all(bind=engine)
 
 
