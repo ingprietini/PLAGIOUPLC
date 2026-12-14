@@ -465,7 +465,7 @@ DATABASE_URL=sqlite:///./data/antiplagio.db
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./data/antiplagio.db` | URL de la base de datos: `sqlite:///...` o `postgres://` / `postgresql://...` |
 | `POSTGRES_URL` | — | Alternativa a `DATABASE_URL`, usada solo si esta no está definida. Es el nombre que usan algunas integraciones (Neon, Supabase) |
-| `SEARCH_WEB_ENGINES` | `google,yahoo,yandex,duckduckgo,bing,brave,mojeek,startpage` | Buscadores sin clave (vía ddgs), en orden rotativo |
+| `SEARCH_WEB_ENGINES` | `google,yahoo,yandex,duckduckgo,bing,brave,mojeek,startpage` | Buscadores sin clave (vía ddgs), en orden rotativo. Se omiten los que la versión instalada de ddgs no ofrece (en la 9.16: google, bing y yandex) |
 | `GOOGLE_API_KEY` / `GOOGLE_CSE_ID` | — | Google Custom Search (opcional) |
 | `MAX_SOURCES_TO_CHECK` | `60` | Páginas que se descargan y comparan por análisis |
 | `MAX_RESULTS_PER_QUERY` | `6` | Resultados pedidos al buscador por consulta |
@@ -524,6 +524,21 @@ compartido cuando recibe muchas consultas. En Render se ve como "Consultas web r
    completo del PDF.
 6. **PDF completos**. En páginas de repositorios y revistas (DSpace, OJS) se sigue la etiqueta
    `citation_pdf_url` para leer el documento completo, no solo la ficha.
+7. **Tiendas en línea, sitios de tareas, foros y blogs** (`SITE_SEARCH_DOMAINS`). Una ficha de
+   Mercado Libre o un trabajo subido a Studocu casi nunca sale entre los primeros resultados de
+   una búsqueda general aunque contenga el texto. Por eso, además, cada oración elegida se busca
+   en un grupo de esos sitios con el operador `site:`: con Google (Serper o CSE) el grupo entero
+   va en una consulta (`site:a OR site:b ...`, 10 sitios); los buscadores sin clave no aceptan
+   `OR` y reciben un sitio por consulta. Lo que se encuentra ahí tiene cupo propio de descargas
+   (`MAX_SITE_SOURCES`) y aparece en el informe como *Tiendas en línea*, *Sitios de tareas y
+   documentos* o *Foros, blogs y redes sociales*.
+8. **Páginas de tiendas y aplicaciones JavaScript**. Además del texto visible se lee lo que la
+   página declara para buscadores: `meta description`, datos estructurados JSON-LD (descripción
+   de productos, reseñas, preguntas y respuestas de foros) y, si la página llega casi vacía, el
+   estado inicial que trae embebido (`__NEXT_DATA__`, `__PRELOADED_STATE__`...). Las que siguen
+   vacías (AliExpress, Temu) o rechazan la descarga directa (403 de Cloudflare, Studocu) se leen
+   con un navegador remoto si se configura `PAGE_READER_URL`; si no, se comparan con el
+   fragmento que dio el buscador.
 
 Además, todas las peticiones pasan por `plagiarism/traffic.py`:
 
@@ -545,6 +560,11 @@ Además, todas las peticiones pasan por `plagiarism/traffic.py`:
 | `MAX_REPOSITORY_FULLTEXT` | `8` | Tesis o artículos cuyo PDF completo se descarga por análisis |
 | `MAX_WIKI_PHRASE_QUERIES` | `30` | Frases exactas buscadas en Wikipedia por análisis |
 | `FOLLOW_PDF_LINKS` | `true` | Seguir `citation_pdf_url` hasta el PDF completo |
+| `SITE_SEARCH_DOMAINS` | Mercado Libre, AliExpress, Amazon, Studocu, Brainly… (30 sitios, ver `config.py`) | Sitios no académicos donde además se busca con `site:`. Vacío = desactivado |
+| `SITES_PER_QUERY` | `10` | Sitios por consulta con Google (`site:a OR site:b ...`) |
+| `MAX_SITE_QUERIES` | `15` | Consultas dirigidas a esos sitios en la pasada 1 (la pasada 3 hace la mitad) |
+| `MAX_SITE_SOURCES` | `12` | Páginas de esos sitios que se descargan con cupo propio |
+| `PAGE_READER_URL` / `PAGE_READER_KEY` | — | Lector con navegador para páginas armadas con JavaScript o protegidas, con el formato de [Jina Reader](https://jina.ai/reader/) (p. ej. `https://r.jina.ai/` o una instancia propia). Recibe solo la URL de la fuente. Ritmo: `PROVIDER_LIMITS=reader=...`; cupo diario: `PROVIDER_DAILY_LIMITS=reader=...` |
 | `ENABLE_LOCAL_INDEX` | `true` | Índice local de fuentes |
 | `LOCAL_INDEX_MAX_CANDIDATES` | `25` | Fuentes del índice que se revisan por análisis |
 | `LOCAL_INDEX_MAX_FINGERPRINTS` | `1500` | Tope de huellas por documento (limita el tamaño de la base) |
@@ -587,6 +607,8 @@ Recomendaciones para producción:
 | Los análisis o la caché desaparecen en Render | El backend usa SQLite y el disco de Render es efímero | Configura `DATABASE_URL` con Postgres (ver [Base de datos en producción](#base-de-datos-en-producción-render)) |
 | `No module named 'psycopg2'` | Dependencias del backend desactualizadas | `python -m pip install -r backend/requirements.txt` |
 | "Consultas web respondidas" baja (p. ej. 17/40) | Los buscadores sin clave bloquean la IP del servidor | Configura `SERPER_API_KEY` o `BRAVE_API_KEY`; revisa `GET /api/diagnostics/search` |
+| No se detecta texto copiado de AliExpress, Temu u otra tienda | La página se arma con JavaScript o bloquea la descarga directa: solo se compara el fragmento del buscador | Configura `PAGE_READER_URL`; agrega el sitio a `SITE_SEARCH_DOMAINS` si no está |
+| Brave aparece en pausa en el diagnóstico | Brave cifra sus enlaces (`/go/v1/...`) y ddgs no puede leerlos | Es esperado; las consultas pasan a los demás buscadores |
 | "Tu análisis está en cola" | Ya hay `MAX_CONCURRENT_ANALYSES` análisis en curso | Es esperado con muchos usuarios; con más CPU, sube `MAX_CONCURRENT_ANALYSES` |
 | `/api/health` responde `"database": "sqlite"` en Render | `DATABASE_URL` no se aplicó | Revisa el nombre de la variable en el servicio y vuelve a desplegar (ver [Base de datos en producción](#base-de-datos-en-producción-render)) |
 | WebSocket se cierra sin mensajes | Timeout en búsqueda web | Cada consulta tiene timeout de 15s; las que exceden se saltan |

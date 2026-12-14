@@ -16,6 +16,9 @@ const TYPE_COLORS: Record<string, string> = {
   academico: "bg-violet-500",
   wikipedia: "bg-sky-500",
   repositorio: "bg-orange-500",
+  tienda: "bg-emerald-500",
+  tareas: "bg-amber-500",
+  foro: "bg-cyan-600",
 }
 
 const SEARCH_NAMES: Record<string, string> = {
@@ -174,6 +177,8 @@ export const PlagiarismStats = memo(function PlagiarismStats({
                 Consultas web respondidas: {health.web_queries_ok}/{health.web_queries}
                 {enginesOk.length > 0 && ` · buscadores: ${enginesOk.join(", ")}`}
                 {apisOk.length > 0 && ` · bases: ${apisOk.join(", ")}`}
+                {(health.site_queries?.queries ?? 0) > 0 &&
+                  ` · búsqueda en tiendas, sitios de tareas y foros: ${health.site_queries!.with_results}/${health.site_queries!.queries} consultas con resultados`}
                 {` · ${health.candidates} fuentes candidatas`}
                 {(health.local_index ?? 0) > 0 && ` · ${health.local_index} del índice de la plataforma`}
                 {(health.busy_skipped ?? 0) > 0 && ` · ${health.busy_skipped} consultas omitidas por alta demanda`}

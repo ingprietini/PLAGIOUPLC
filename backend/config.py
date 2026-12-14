@@ -81,6 +81,38 @@ MAX_WIKI_PHRASE_QUERIES = _int("MAX_WIKI_PHRASE_QUERIES", 30)
 # En páginas de repositorios y revistas, seguir la etiqueta citation_pdf_url para leer el PDF completo.
 FOLLOW_PDF_LINKS = os.getenv("FOLLOW_PDF_LINKS", "true").lower() != "false"
 
+# --- Sitios no académicos: tiendas, sitios de tareas, foros y blogs ---
+# Además de la búsqueda general, se busca de forma dirigida (operador site:) en estos sitios:
+# una ficha de Mercado Libre o un trabajo subido a Studocu casi nunca sale entre los primeros
+# resultados aunque contenga el texto. Vacío = sin búsqueda dirigida.
+# Cada oración elegida se busca en un grupo de sitios (por turnos). Por defecto, 3 grupos de 10
+# (ver SITES_PER_QUERY): tiendas en línea; sitios de tareas; blogs, foros y otros.
+_DEFAULT_SITE_SEARCH = (
+    "mercadolibre.com.pe,aliexpress.com,amazon.com,falabella.com.pe,temu.com,shein.com,"
+    "mercadolibre.com.mx,mercadolibre.com.ar,mercadolibre.com.co,ebay.com,"
+    "studocu.com,scribd.com,monografias.com,buenastareas.com,slideshare.net,brainly.lat,"
+    "clubensayos.com,rincondelvago.com,docsity.com,coursehero.com,"
+    "blogspot.com,wordpress.com,medium.com,reddit.com,quora.com,taringa.net,"
+    "issuu.com,pdfcoffee.com,ripley.com.pe,alibaba.com"
+)
+SITE_SEARCH_DOMAINS = [d.strip().lower() for d in os.getenv("SITE_SEARCH_DOMAINS", _DEFAULT_SITE_SEARCH).split(",")
+                       if d.strip()]
+# Sitios por consulta con Google (Serper o CSE), que acepta "site:a OR site:b": 12 palabras de la
+# oración + 10 sitios + 9 OR = 31, dentro del máximo de 32 palabras de Google. Los buscadores sin
+# clave no aceptan OR: con ellos cada consulta va a un solo sitio del grupo, por turnos.
+SITES_PER_QUERY = _int("SITES_PER_QUERY", 10)
+MAX_SITE_QUERIES = _int("MAX_SITE_QUERIES", 15)   # consultas dirigidas de la pasada 1 (la pasada 3 hace la mitad)
+# Páginas halladas en esos sitios que se descargan con cupo propio, para que los muchos
+# artículos de la búsqueda general no las dejen fuera.
+MAX_SITE_SOURCES = _int("MAX_SITE_SOURCES", 12)
+
+# Lector de páginas con navegador (opcional), para páginas que llegan vacías porque se arman con
+# JavaScript (AliExpress, Temu...) o que rechazan la descarga directa (403). Formato de Jina
+# Reader: se pide PAGE_READER_URL + url de la fuente, p. ej. https://r.jina.ai/ o una instancia
+# propia. Recibe solo la URL pública de la fuente, nunca el texto analizado.
+PAGE_READER_URL = os.getenv("PAGE_READER_URL", "").strip()
+PAGE_READER_KEY = os.getenv("PAGE_READER_KEY", "")
+
 # --- Uso masivo ---
 # Índice local: huellas de todas las páginas que la plataforma ya descargó. Se consulta antes
 # que internet, así que cuanto más se usa la plataforma, menos búsquedas externas necesita.

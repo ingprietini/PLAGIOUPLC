@@ -68,6 +68,9 @@ _DEFAULT_POLICIES: dict[str, Policy] = {
     # Descargas: total del servidor y por sitio web (nunca se pausa el total).
     "fetch": Policy(rate=10.0, concurrency=12, burst=20, fail_threshold=10**9),
     "host": Policy(rate=1.0, concurrency=2, burst=3, fail_threshold=4, cooldown=60.0, max_cooldown=600.0),
+    # Lector con navegador (PAGE_READER_URL): cada página tarda varios segundos en renderizarse.
+    # 0.3/s = 18 páginas por minuto; con una clave o una instancia propia se sube con PROVIDER_LIMITS.
+    "reader": Policy(rate=0.3, concurrency=2, burst=2, fail_threshold=4, cooldown=120.0),
 }
 
 

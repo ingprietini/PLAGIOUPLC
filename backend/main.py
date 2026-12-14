@@ -252,7 +252,7 @@ _diag_lock = asyncio.Lock()
 async def _probe_providers() -> dict:
     """Prueba cada proveedor directamente (sin caché ni pausas), para diagnosticar bloqueos."""
     from ddgs import DDGS
-    from config import OPENALEX_API_KEY, SEARCH_WEB_ENGINES, SEARXNG_URL, SERPER_API_KEY
+    from config import OPENALEX_API_KEY, PAGE_READER_URL, SEARCH_WEB_ENGINES, SEARXNG_URL, SERPER_API_KEY
     from plagiarism import search as search_mod
 
     query = "En un lugar de la Mancha de cuyo nombre no quiero acordarme no ha mucho tiempo que vivía un hidalgo"
@@ -261,12 +261,18 @@ async def _probe_providers() -> dict:
         start = time.time()
         try:
             results = DDGS(timeout=10).text(query, max_results=5, backend=engine_name, region="es-es") or []
-            return {"ok": bool(results), "results": len(results), "seconds": round(time.time() - start, 1)}
+            # Un motor que solo devuelve enlaces cifrados (Brave: /go/v1/...) no sirve aunque responda.
+            usable = sum(1 for r in results if search_mod.usable_url(r.get("href", "")))
+            return {"ok": usable > 0, "results": len(results), "usable_urls": usable,
+                    "seconds": round(time.time() - start, 1)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:160], "seconds": round(time.time() - start, 1)}
 
-    engines = await asyncio.gather(*(traffic.run_in("net", run_engine, e) for e in SEARCH_WEB_ENGINES))
-    report = {"web": dict(zip(SEARCH_WEB_ENGINES, engines))}
+    active = search_mod.web_engines()
+    engines = await asyncio.gather(*(traffic.run_in("net", run_engine, e) for e in active))
+    report = {"web": dict(zip(active, engines)),
+              "web_unavailable_in_ddgs": [e for e in SEARCH_WEB_ENGINES if e not in active],
+              "page_reader": bool(PAGE_READER_URL)}
 
     client = await search_mod.get_api_client()
     checks = {

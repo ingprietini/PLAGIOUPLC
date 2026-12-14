@@ -8,12 +8,14 @@ Pasada 1 - Fuentes conocidas y búsqueda amplia.
               clave (Serper, Brave, Google CSE o SearXNG) o, si no hay, varios
               buscadores web; frases exactas en Wikipedia; palabras clave en OpenAlex,
               Crossref, Wikipedia y repositorios de tesis de Perú y Latinoamérica
-              (ALICIA, LA Referencia).
+              (ALICIA, LA Referencia); y búsqueda dirigida (site:) en tiendas en línea,
+              sitios de tareas, foros y blogs (SITE_SEARCH_DOMAINS), que casi nunca salen
+              entre los primeros resultados de una búsqueda general.
 Pasada 2 - Reintento: las consultas web que fallaron se repiten si queda algún
            buscador activo.
 Pasada 3 - Búsqueda dirigida: las oraciones que aún no tienen fuente se buscan como
-           frase exacta en la web, en Wikipedia y en los repositorios, y por palabras
-           clave en las bases académicas.
+           frase exacta en la web, en Wikipedia y en los repositorios, por palabras
+           clave en las bases académicas y en otros grupos de tiendas, tareas y foros.
 Pasada 4 - Verificación: reintento de descargas fallidas.
 
 Uso masivo: cada petición pasa por plagiarism.traffic (ritmo y simultaneidad por
@@ -30,6 +32,7 @@ encontradas nunca se pierden entre revisiones; el índice puede aportar fuentes 
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -59,18 +62,21 @@ from config import (
     MAX_REPOSITORY_FULLTEXT,
     MAX_REPOSITORY_QUERIES,
     MAX_RESULTS_PER_QUERY,
+    MAX_SITE_QUERIES,
+    MAX_SITE_SOURCES,
     MAX_SOURCES_TO_CHECK,
     MAX_WIKI_PHRASE_QUERIES,
     PROVIDER_MAX_WAIT,
     SEARCH_CALL_TIMEOUT,
     SEARCH_CONCURRENCY,
     SEARCH_ROUND_TIMEOUT,
-    SEARCH_WEB_ENGINES,
     SEARXNG_URL,
     SERPER_API_KEY,
+    SITE_SEARCH_DOMAINS,
+    SITES_PER_QUERY,
     SOURCE_FLAG_COVERAGE,
 )
-from plagiarism import cache, source_index, traffic
+from plagiarism import cache, sites, source_index, traffic
 from plagiarism.alignment import PreparedDocument, SourceMatch, compare, prepare_document
 from plagiarism.search import (
     fetch_page_text,
@@ -84,6 +90,7 @@ from plagiarism.search import (
     search_vufind,
     search_web_engine,
     search_wikipedia,
+    web_engines,
 )
 from plagiarism.text_utils import (
     STOP_WORDS,
@@ -111,7 +118,11 @@ _ACADEMIC_HOST_HINTS = (
     "lareferencia",
 )
 SOURCE_TYPE_LABELS = {"web": "Internet", "academico": "Publicaciones académicas", "wikipedia": "Wikipedia",
-                      "repositorio": "Documentos previos"}
+                      "repositorio": "Documentos previos", **sites.SITE_TYPE_LABELS}
+# Google (Serper, CSE) acepta "(site:a OR site:b ...)" en una consulta; los demás buscadores, un sitio.
+_OR_SITE_PROVIDERS = {"serper", "google_cse"}
+_SITE_PHRASE_WORDS = 12
+_QUERY_SYNTAX_RE = re.compile(r"[\"()«»“”…]")
 _NAMES = {
     "duckduckgo": "DuckDuckGo", "startpage": "Startpage", "google": "Google", "bing": "Bing", "yahoo": "Yahoo",
     "yandex": "Yandex", "brave": "Brave", "mojeek": "Mojeek",
@@ -137,6 +148,7 @@ class Candidate:
     fetch_failed: bool = False
     fulltext: bool = False  # descargar el texto completo aunque ya haya resumen (tesis, artículos abiertos)
     academic: bool = False  # resumen académico recuperado del índice local
+    site: bool = False  # hallada por la búsqueda dirigida a tiendas, sitios de tareas y foros
 
     @property
     def source_type(self) -> str:
@@ -145,7 +157,14 @@ class Candidate:
         host = urlsplit(self.url).netloc
         if host.endswith("wikipedia.org") or "wikipedia" in self.providers:
             return "wikipedia"
-        if self.academic or self.providers & _ACADEMIC_PROVIDERS or any(h in self.url.lower() for h in _ACADEMIC_HOST_HINTS):
+        if self.academic or self.providers & _ACADEMIC_PROVIDERS:
+            return "academico"
+        # Antes que las pistas académicas de la URL: una ficha de producto o un documento de
+        # Studocu puede tener "journal" o "tesis" en la dirección.
+        category = sites.host_category(host)
+        if category:
+            return category
+        if any(h in self.url.lower() for h in _ACADEMIC_HOST_HINTS):
             return "academico"
         return "web"
 
@@ -227,11 +246,16 @@ class _Analysis:
         ) if enabled]
         self.repositories = [name for name, enabled in (("alicia", ENABLE_ALICIA), ("lareferencia", ENABLE_LAREFERENCIA))
                              if enabled]
-        self.engine_stats: dict[str, dict[str, int]] = {e: {"ok": 0, "fail": 0, "skipped": 0} for e in SEARCH_WEB_ENGINES}
+        self.engines = list(web_engines())
+        self.engine_stats: dict[str, dict[str, int]] = {e: {"ok": 0, "fail": 0, "skipped": 0} for e in self.engines}
         self.keyed_stats: dict[str, dict[str, int]] = {}
         self.api_stats: dict[str, dict[str, int]] = {}
         self.web_queries_total = 0
         self.web_queries_ok = 0
+        # Búsqueda dirigida a tiendas, sitios de tareas y foros: grupos de sitios, uno por consulta.
+        self.site_groups = sites.chunk_groups(SITE_SEARCH_DOMAINS, SITES_PER_QUERY)
+        self.site_stats = {"queries": 0, "answered": 0, "with_results": 0}
+        self.site_jobs_made = 0
         self.busy = 0  # consultas omitidas porque el proveedor no tuvo turno libre a tiempo (carga)
         self.paused_announced: set[str] = set()
         self.local = {"candidates": 0, "remembered": 0, "repository": 0}
@@ -260,6 +284,27 @@ class _Analysis:
         start = s.start_token + (length - size) // 2
         words = self.doc.tokens.excerpt(self.doc.text, start, start + size, max_chars=200).strip(" ,;:.")
         return f'"{words}"'
+
+    def _site_phrase(self, idx: int) -> str:
+        """Tramo central de la oración, sin comillas: deja lugar a los operadores site: (Google
+        admite 32 palabras por consulta) y tolera cambios menores en el texto copiado."""
+        s = self.doc.sentences[idx]
+        length = s.end_token - s.start_token
+        size = min(_SITE_PHRASE_WORDS, length)
+        start = s.start_token + (length - size) // 2
+        phrase = self.doc.tokens.excerpt(self.doc.text, start, start + size, max_chars=160)
+        # Comillas y paréntesis del texto cambiarían el sentido de la consulta (frase exacta, grupos).
+        return re.sub(r"\s+", " ", _QUERY_SYNTAX_RE.sub(" ", phrase)).strip(" ,;:.")
+
+    def _site_jobs(self, indices: list[int], group_shift: int) -> list[tuple[int, tuple[str, ...], int]]:
+        """Reparte los grupos de sitios entre las oraciones elegidas, por turnos (orden determinista)."""
+        if not self.site_groups:
+            return []
+        jobs = []
+        for j, idx in enumerate(indices):
+            jobs.append((idx, self.site_groups[(j + group_shift) % len(self.site_groups)], self.site_jobs_made))
+            self.site_jobs_made += 1
+        return jobs
 
     def _content_words(self, idx: int) -> list[tuple[int, str]]:
         """Palabras con contenido de la oración (posición, forma original), sin repetir."""
@@ -290,7 +335,7 @@ class _Analysis:
         s = self.doc.sentences[idx]
         return sum(1 for p in range(s.start_token, s.end_token) if p in covered) / max(1, s.end_token - s.start_token)
 
-    def _add_results(self, results: list[dict]) -> None:
+    def _add_results(self, results: list[dict], site: bool = False) -> None:
         for r in results:
             url = normalize_url(r.get("url", ""))
             if not url:
@@ -298,6 +343,7 @@ class _Analysis:
             cand = self.candidates.get(url)
             if cand is None:
                 cand = self.candidates[url] = Candidate(url=url)
+            cand.site = cand.site or site
             cand.hits += 1
             if r.get("provider"):
                 cand.providers.add(r["provider"])
@@ -388,7 +434,7 @@ class _Analysis:
         return ("ok" if res else "empty"), res
 
     def _engine_order(self, query: str) -> list[str]:
-        alive = [e for e in SEARCH_WEB_ENGINES if traffic.available(f"web:{e}")]
+        alive = [e for e in self.engines if traffic.available(f"web:{e}")]
         if not alive:
             return []
         shift = _stable_rank(query) % len(alive)
@@ -400,19 +446,34 @@ class _Analysis:
     def _web_available(self) -> bool:
         return bool(self._keyed_available() or self._engine_order(""))
 
-    async def _web_query(self, query: str, strict_empty: bool) -> tuple[bool, list[dict]]:
+    async def _web_query(
+        self,
+        query: str,
+        strict_empty: bool,
+        need: int = ENGINES_PER_QUERY,
+        max_attempts: int | None = None,
+        scope: str | None = None,
+    ) -> tuple[bool, list[dict]]:
         """Busca la consulta en la web.
 
         1) Una API con clave (pensadas para volumen): si responde, basta con ella.
         2) Si no hay o están en pausa, buscadores gratuitos hasta obtener resultados de
-           ENGINES_PER_QUERY de ellos, saltando los que están en pausa global.
+           `need` de ellos (ENGINES_PER_QUERY), saltando los que están en pausa global.
+
+        scope: sitios a los que se limita la consulta (búsqueda dirigida), para mostrarlo en vivo.
         """
         position = self._position(query)
+        max_attempts = max_attempts or need + 2
+        where = ""
+        extra: dict = {}
+        if scope:
+            shown = scope if scope.count(",") < 2 else ", ".join(scope.split(", ")[:2]) + "…"
+            where, extra = f" solo en {shown}", {"sites": scope}
         for name, search in self._keyed_available():
             async with self.web_sem:
                 await self._activity(
-                    f"Buscando en {_label(name)}...", stage="search", provider=name, fragment=query, position=position,
-                    log=f"Buscando en {_label(name)}: «{query[:70]}…»",
+                    f"Buscando en {_label(name)}{where}...", stage="search", provider=name, fragment=query,
+                    position=position, log=f"Buscando en {_label(name)}{where}: «{query[:70]}…»", **extra,
                 )
                 status, res = await self._attempt(lambda: search(query))
             stats = self.keyed_stats.setdefault(name, {"ok": 0, "fail": 0, "skipped": 0})
@@ -427,7 +488,7 @@ class _Analysis:
         attempts = 0
         any_response = False
         for engine in self._engine_order(query):
-            if engines_with_results >= ENGINES_PER_QUERY or attempts >= ENGINES_PER_QUERY + 2:
+            if engines_with_results >= need or attempts >= max_attempts:
                 break
             name = f"web:{engine}"
             if not traffic.available(name):
@@ -435,8 +496,8 @@ class _Analysis:
             attempts += 1
             async with self.web_sem:
                 await self._activity(
-                    f"Buscando en {_label(engine)}...", stage="search", provider=engine, fragment=query, position=position,
-                    log=f"Buscando en {_label(engine)}: «{query[:70]}…»",
+                    f"Buscando en {_label(engine)}{where}...", stage="search", provider=engine, fragment=query,
+                    position=position, log=f"Buscando en {_label(engine)}{where}: «{query[:70]}…»", **extra,
                 )
                 status, res = await self._attempt(
                     lambda e=engine: search_web_engine(query, e, MAX_RESULTS_PER_QUERY, self.region))
@@ -457,6 +518,23 @@ class _Analysis:
                     traffic.record(name, False, "sin resultados")
                 await self._announce_pause(name)
         return any_response, collected
+
+    async def _site_search(self, idx: int, group: tuple[str, ...], turn: int) -> tuple[bool, list[dict]]:
+        """Busca un tramo de la oración solo en un grupo de sitios (tiendas, tareas, foros).
+
+        Con Google vía Serper o CSE, el grupo entero va en una consulta (site:a OR site:b...).
+        Los buscadores sin clave no aceptan OR: cada consulta va a un sitio del grupo, por turnos.
+        Que no haya resultados es lo normal (el texto no está en esos sitios): no cuenta como fallo.
+        """
+        phrase = self._site_phrase(idx)
+        keyed = self._keyed_available()
+        if keyed and keyed[0][0] in _OR_SITE_PROVIDERS and len(group) > 1:
+            query, scope = f"{phrase} ({' OR '.join('site:' + d for d in group)})", ", ".join(group)
+        else:
+            domain = group[turn % len(group)]
+            query, scope = f"{phrase} site:{domain}", domain
+        self._register_query(query, idx)
+        return await self._web_query(query, strict_empty=False, need=1, max_attempts=2, scope=scope)
 
     async def _api_query(self, name: str, query: str, factory, label: str | None = None) -> list[dict]:
         stats = self.api_stats.setdefault(name, {"ok": 0, "fail": 0, "skipped": 0})
@@ -490,16 +568,19 @@ class _Analysis:
         strict_empty: bool,
         phrase_queries: list[str] = (),
         repo_queries: list[str] = (),
+        site_jobs: list[tuple[int, tuple[str, ...], int]] = (),
     ) -> list[str]:
         """Ejecuta una ronda de búsquedas con tiempo máximo; devuelve las consultas web fallidas.
 
         phrase_queries: frases exactas para Wikipedia. repo_queries: consultas para los
-        repositorios de tesis. Los resultados se incorporan en el orden de las consultas,
-        no en el de llegada.
+        repositorios de tesis. site_jobs: (oración, grupo de sitios, turno) de la búsqueda
+        dirigida. Los resultados se incorporan en el orden de las consultas, no en el de llegada.
         """
         jobs: list[tuple[str, str, asyncio.Task]] = []
         for q in web_queries:
             jobs.append(("web", q, asyncio.create_task(self._web_query(q, strict_empty))))
+        for idx, group, turn in site_jobs:
+            jobs.append(("site", "", asyncio.create_task(self._site_search(idx, group, turn))))
         for q in phrase_queries:
             self.wiki_phrased.add(q)
             jobs.append(("api", q, asyncio.create_task(self._api_query(
@@ -541,6 +622,13 @@ class _Analysis:
                 else:
                     failed.append(q)
                 self._add_results(items)
+            elif kind == "site":
+                # No cuentan en "consultas web respondidas": que no haya resultados es lo normal.
+                ok, items = result if result else (False, [])
+                self.site_stats["queries"] += 1
+                self.site_stats["answered"] += int(ok)
+                self.site_stats["with_results"] += int(bool(items))
+                self._add_results(items, site=True)
             elif result:
                 self._add_results(result)
         return failed
@@ -717,8 +805,12 @@ class _Analysis:
                 c.fulltext = True
                 self.fulltext_used += 1
         selected = [c.url for c in top]
+        # Lo hallado en tiendas, sitios de tareas y foros (búsqueda dirigida) tiene cupo propio: con
+        # muchos candidatos, los artículos de la búsqueda general lo dejarían fuera.
+        rest = ordered[MAX_SOURCES_TO_CHECK:]
+        selected += [c.url for c in rest if c.site and c.needs_fetch and c.url not in self.matches][:MAX_SITE_SOURCES]
         # Las fuentes con texto entregado por una API no cuestan descargas: entran todas.
-        selected += [c.url for c in ordered[MAX_SOURCES_TO_CHECK:] if not c.needs_fetch]
+        selected += [c.url for c in rest if not c.needs_fetch]
         return [u for u in selected if u not in self.matches]
 
     # ------------------------------------------------------------- pasadas
@@ -745,6 +837,7 @@ class _Analysis:
         api_q: list[str] = []
         phrase_q: list[str] = []
         repo_q: list[str] = []
+        site_q: list[tuple[int, tuple[str, ...], int]] = []
         failed: list[str] = []
         if pending:
             if len(pending) < len(searchable):
@@ -763,13 +856,15 @@ class _Analysis:
             if self.repositories:
                 repo_q = list(dict.fromkeys(q for q in (self._register_query(self._repo_query(i), i)
                                                         for i in _spread_pick(pending, MAX_REPOSITORY_QUERIES, score)) if q))
+            site_q = self._site_jobs(_spread_pick(pending, MAX_SITE_QUERIES, score), group_shift=0)
             failed = await self._search_round(web_q, api_q, 14, 28, "Pasada 1/4", strict_empty=True,
-                                              phrase_queries=phrase_q, repo_queries=repo_q)
+                                              phrase_queries=phrase_q, repo_queries=repo_q, site_jobs=site_q)
         else:
             await self._activity("Todo el texto coincide con fuentes ya conocidas: no hace falta buscar en internet.",
                                  stage="pass", log="Pasada 1: todo el texto tiene fuente conocida")
         self.passes.append({"pass": 1, "known_sources": len(known), "web_queries": len(web_q), "api_queries": len(api_q),
-                            "wikipedia_phrases": len(phrase_q), "repository_queries": len(repo_q), "failed": len(failed)})
+                            "wikipedia_phrases": len(phrase_q), "repository_queries": len(repo_q),
+                            "site_queries": len(site_q), "failed": len(failed)})
 
         # Pasada 2
         self.current_pass, self.pct = 2, 28
@@ -796,7 +891,7 @@ class _Analysis:
 
         # Pasada 3: oraciones aún sin fuente.
         self.current_pass, self.pct = 3, 50
-        web_q, api_q3, phrase_q3, repo_q3 = [], [], [], []
+        web_q, api_q3, phrase_q3, repo_q3, site_q3 = [], [], [], [], []
         before = len(self.candidates)
         if self.deadline - time.monotonic() > 30:
             covered = self._covered()
@@ -810,18 +905,20 @@ class _Analysis:
                 phrase_q3 = [q for q in dict.fromkeys(exact) if q not in self.wiki_phrased][: MAX_WIKI_PHRASE_QUERIES // 2]
             if self.repositories:
                 repo_q3 = list(dict.fromkeys(exact))[: max(0, MAX_REPOSITORY_QUERIES // 2)]
-            if web_q or api_q3 or phrase_q3 or repo_q3:
+            # Otro grupo de sitios que el de la pasada 1 para las oraciones de cada tramo.
+            site_q3 = self._site_jobs(_spread_pick(uncovered, MAX_SITE_QUERIES // 2, score), group_shift=1)
+            if web_q or api_q3 or phrase_q3 or repo_q3 or site_q3:
                 await self._activity("Pasada 3/4: búsqueda dirigida de frases exactas...", stage="pass",
                                      log=f"Pasada 3: {len(uncovered)} oraciones aún sin fuente")
                 await self._search_round(web_q, api_q3, 50, 58, "Pasada 3/4", strict_empty=False,
-                                         phrase_queries=phrase_q3, repo_queries=repo_q3)
+                                         phrase_queries=phrase_q3, repo_queries=repo_q3, site_jobs=site_q3)
                 await self._fetch_and_compare(self._to_fetch(), 58, 64, "Verificando nuevas fuentes")
         else:
             await self._activity("Tiempo máximo alcanzado: se omite la pasada 3.", stage="pass",
                                  log="Pasada 3 omitida por tiempo")
         self.passes.append({"pass": 3, "web_queries": len(web_q), "api_queries": len(api_q3),
                             "wikipedia_phrases": len(phrase_q3), "repository_queries": len(repo_q3),
-                            "new_sources": len(self.candidates) - before})
+                            "site_queries": len(site_q3), "new_sources": len(self.candidates) - before})
 
         # Pasada 4: verificación.
         self.current_pass, self.pct = 4, 64
@@ -933,6 +1030,7 @@ class _Analysis:
                 "engines": {e: {"ok": s["ok"], "fail": s["fail"]} for e, s in self.engine_stats.items()},
                 "keyed": self.keyed_stats,
                 "apis": self.api_stats,
+                "site_queries": self.site_stats,
                 "candidates": len(self.candidates),
                 "local_index": self.local["candidates"],
                 "remembered": self.local["remembered"],

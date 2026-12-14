@@ -30,6 +30,12 @@ const PROVIDER_LABEL: Record<string, string> = {
   lareferencia: "LA Referencia (repositorios de Latinoamérica)",
 }
 
+/** "a.com, b.com, c.com, d.com" -> "a.com, b.com y 2 sitios más" */
+function shortSites(sites: string) {
+  const list = sites.split(",").map((s) => s.trim()).filter(Boolean)
+  return list.length <= 2 ? list.join(" y ") : `${list.slice(0, 2).join(", ")} y ${list.length - 2} sitios más`
+}
+
 function formatElapsed(seconds = 0) {
   const m = Math.floor(seconds / 60)
   const s = seconds % 60
@@ -127,7 +133,13 @@ export function AnalysisProgress({ live, connection }: AnalysisProgressProps) {
           {activity.stage === "search" && (
             <>
               <p className="mt-1 text-xs text-blue-900">
-                Buscando en <b>{PROVIDER_LABEL[activity.provider ?? ""] ?? activity.provider}</b> este fragmento de tu documento:
+                Buscando en <b>{PROVIDER_LABEL[activity.provider ?? ""] ?? activity.provider}</b>
+                {activity.sites && (
+                  <>
+                    {" "}solo en <b title={activity.sites}>{shortSites(activity.sites)}</b>
+                  </>
+                )}{" "}
+                este fragmento de tu documento:
               </p>
               <blockquote className="mt-2 border-l-4 border-blue-400 bg-white px-3 py-2 text-sm italic text-gray-800">
                 {position?.text || activity.fragment}

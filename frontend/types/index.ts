@@ -67,6 +67,8 @@ export interface AnalysisStats {
     remembered?: number
     /** consultas omitidas por alta demanda */
     busy_skipped?: number
+    /** búsqueda dirigida a tiendas, sitios de tareas y foros (operador site:) */
+    site_queries?: { queries: number; answered: number; with_results: number }
   }
   bibliography_excluded?: boolean
   search_passes?: Array<Record<string, number>>
@@ -96,7 +98,7 @@ export interface SourceResult {
   verified_full_text?: boolean | null
   quoted_similarity?: number | null
   exclusive_similarity?: number | null
-  source_type?: "web" | "academico" | "wikipedia" | "repositorio" | null
+  source_type?: "web" | "academico" | "wikipedia" | "repositorio" | "tienda" | "tareas" | "foro" | null
   providers?: string[] | null
 }
 
@@ -141,6 +143,8 @@ export interface AnalysisActivity {
   } | null
   url?: string
   title?: string
+  /** sitios a los que se limita la búsqueda en curso (búsqueda dirigida), separados por comas */
+  sites?: string
   done?: number
   total?: number
   similarity?: number

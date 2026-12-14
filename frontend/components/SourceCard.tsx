@@ -10,6 +10,9 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
   academico: "Académica",
   wikipedia: "Wikipedia",
   repositorio: "Documento previo",
+  tienda: "Tienda en línea",
+  tareas: "Sitio de tareas",
+  foro: "Foro, blog o red social",
 }
 
 export const SourceCard = memo(function SourceCard({

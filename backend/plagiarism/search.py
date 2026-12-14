@@ -20,9 +20,17 @@ Cada proveedor devuelve una lista de resultados, [] si no hubo, o None si falló
 (bloqueo, timeout); los fallos nunca se guardan en caché. Todas las peticiones pasan
 por plagiarism.traffic (límites compartidos, interruptores y deduplicación) y pueden
 lanzar traffic.Unavailable o traffic.Busy si el proveedor no se intentó.
+
+Descarga de páginas: además del texto visible, se lee el texto que la página declara para
+buscadores (meta description, datos estructurados JSON-LD de productos, noticias y foros) y,
+si la página llega casi vacía porque se arma con JavaScript, el estado inicial que trae
+embebido (__NEXT_DATA__, __PRELOADED_STATE__...). Con PAGE_READER_URL, las páginas que siguen
+vacías o que rechazan la descarga directa se leen con un navegador remoto.
 """
 
 import asyncio
+import functools
+import json
 import logging
 import re
 import threading
@@ -42,6 +50,9 @@ from config import (
     MAX_PAGE_CHARS,
     MAX_PDF_PAGES,
     OPENALEX_API_KEY,
+    PAGE_READER_KEY,
+    PAGE_READER_URL,
+    SEARCH_WEB_ENGINES,
     SEARXNG_URL,
     SERPER_API_KEY,
 )
@@ -69,6 +80,33 @@ _CONTROL_RE = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f￾￿]")
 _ATTR_RE = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 # Una página de repositorio o revista con menos texto que esto es una ficha: se busca su PDF.
 _LANDING_PAGE_CHARS = 6000
+# Con menos texto visible que esto, la página probablemente se arma con JavaScript (AliExpress,
+# Temu, muchas tiendas y foros): se lee el estado que trae embebido y, si hay lector, se renderiza.
+_SPA_PAGE_CHARS = 1500
+_EMPTY_PAGE_CHARS = 400
+_BLOCKED_STATUSES = (401, 403)  # el sitio rechaza la descarga directa (antibots, Cloudflare)
+
+_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
+_TYPE_ATTR_RE = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
+# Estado inicial de aplicaciones JavaScript: window.__PRELOADED_STATE__ = {...}, window.runParams = {...}
+_STATE_ASSIGN_RE = re.compile(r"(?:\bwindow\.[A-Za-z_$][\w$]*|\b__[A-Za-z0-9_]+__)\s*=\s*(?=[{\[])")
+_STATE_SCRIPT_TYPES = {"", "text/javascript", "application/javascript", "module", "application/json"}
+_META_TEXT_NAMES = {"description", "og:description", "twitter:description"}
+# Campos de texto de los datos estructurados (schema.org): descripción de un producto, cuerpo de
+# una noticia, pregunta y respuestas de un foro, reseñas.
+_LD_TEXT_KEYS = {"description", "articlebody", "text", "reviewbody", "abstract"}
+_CODE_HINT_RE = re.compile(r"function\s*\(|=>|\{\s*\"|\bvar\(|\bpx;|@media|\\u00[0-9a-f]{2}", re.IGNORECASE)
+_NON_WORD_RE = re.compile(r"[\W_]+")
+_MAX_EXTRA_CHARS = 40000
+_MAX_STATE_STRINGS = 4000
+
+# Enlaces de lectores (markdown) y su cabecera.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((?:[^()\s]|\([^)]*\))*\)")
+_READER_HEADER_RE = re.compile(r"^(?:Title|URL Source|Published Time|Markdown Content|Warning):.*$", re.MULTILINE)
+
+# Motores de ddgs que no son buscadores web (Wikipedia se consulta por su API oficial).
+_NOT_WEB_ENGINES = {"wikipedia", "grokipedia"}
 
 _VUFIND_BASES = {
     "alicia": "https://alicia.concytec.gob.pe/vufind",
@@ -202,6 +240,36 @@ async def _cached(
 
 # --------------------------------------------------------------------------- web
 
+@functools.lru_cache(maxsize=1)
+def web_engines() -> tuple[str, ...]:
+    """Buscadores de SEARCH_WEB_ENGINES que la versión instalada de ddgs ofrece de verdad.
+
+    ddgs desactiva los motores que dejan de funcionar (en la 9.16: google, bing y yandex) y,
+    si se le pide uno desactivado, busca en silencio en otros elegidos al azar: el informe
+    diría "Google" sin serlo. Esos motores se omiten con un aviso; si un ddgs futuro los
+    reactiva, vuelven a usarse solos.
+    """
+    try:
+        from ddgs.engines import ENGINES
+        offered = set(ENGINES.get("text", {})) - _NOT_WEB_ENGINES
+    except Exception as exc:  # otra versión de ddgs: se usa la lista tal cual
+        logger.info("no se pudo leer la lista de motores de ddgs: %s", exc)
+        return tuple(SEARCH_WEB_ENGINES)
+    engines = tuple(e for e in SEARCH_WEB_ENGINES if e in offered)
+    missing = [e for e in SEARCH_WEB_ENGINES if e not in offered]
+    if missing:
+        logger.warning("ddgs no ofrece %s (desactivados en la versión instalada); buscadores sin clave: %s",
+                       ", ".join(missing), ", ".join(engines) or "ninguno")
+    if not engines and offered:
+        engines = tuple(sorted(offered))
+        logger.warning("SEARCH_WEB_ENGINES no tiene motores disponibles; se usan %s", ", ".join(engines))
+    return engines
+
+
+def usable_url(url: str) -> bool:
+    return (url or "").strip().lower().startswith(("http://", "https://"))
+
+
 async def search_web_engine(query: str, engine: str, num_results: int, region: str) -> list[dict] | None:
     """Un buscador concreto vía ddgs. Las respuestas vacías no se guardan: en servidores
     compartidos un "sin resultados" suele ser un bloqueo encubierto."""
@@ -215,10 +283,16 @@ async def search_web_engine(query: str, engine: str, num_results: int, region: s
                 return []
             logger.info("web search failed (%s): %s", engine, exc)
             return None
-        return [
+        results = [
             {"url": r.get("href", ""), "title": r.get("title", ""), "snippet": r.get("body", ""), "provider": f"web:{engine}"}
-            for r in raw[:num_results]
-        ]
+            for r in raw if usable_url(r.get("href", ""))
+        ][:num_results]
+        if raw and not results:
+            # Brave entrega enlaces cifrados (/go/v1/...) que solo su propia página sabe abrir:
+            # cuenta como fallo, así el motor se pausa y la consulta pasa al siguiente.
+            logger.info("web search (%s): ningún resultado trae una URL utilizable", engine)
+            return None
+        return results
 
     async def fetch():
         # ddgs es bloqueante: corre en el grupo de hilos de red, no en el de la base de datos.
@@ -491,7 +565,7 @@ async def search_wikipedia(query: str, lang: str, num_results: int = 3) -> list[
 
 # --------------------------------------------------------------------------- descarga
 
-def extract_text_from_html(html: str) -> str:
+def _visible_text(html: str) -> str:
     html = _BLOCK_TAGS_RE.sub(" ", html)
     html = re.sub(r"<!--.*?-->", " ", html, flags=re.DOTALL)
     html = _BREAK_TAGS_RE.sub("\n", html)
@@ -502,11 +576,128 @@ def extract_text_from_html(html: str) -> str:
     return "\n".join(lines)[:MAX_PAGE_CHARS]
 
 
+def _tag_attrs(tag: str) -> dict[str, str]:
+    return {m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3) or "")
+            for m in _ATTR_RE.finditer(tag)}
+
+
+def _as_prose(raw: str, min_chars: int) -> str:
+    """El valor como texto legible (sin etiquetas HTML), o "" si parece código, una URL o un rótulo."""
+    if "<" in raw and ">" in raw:
+        raw = _TAG_RE.sub(" ", _BREAK_TAGS_RE.sub("\n", raw))
+    lines = (re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in sanitize_text(unescape(raw)).split("\n"))
+    text = "\n".join(line for line in lines if line)
+    if len(text) < min_chars or text.count(" ") < min_chars // 10:
+        return ""
+    if text.startswith(("http://", "https://", "data:", "/", "{", "[")) or _CODE_HINT_RE.search(text):
+        return ""
+    if sum(ch.isalpha() for ch in text) < 0.6 * len(text):
+        return ""
+    return text
+
+
+def _collect_strings(value, out: list[str], keys: set[str] | None, depth: int = 0) -> None:
+    """Cadenas de un JSON: las de los campos `keys` o, con keys=None, todas."""
+    if depth > 40 or len(out) >= _MAX_STATE_STRINGS:
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if keys is not None and isinstance(v, str):
+                if str(k).lower() in keys:
+                    out.append(v)
+            else:
+                _collect_strings(v, out, keys, depth + 1)
+    elif isinstance(value, list):
+        for v in value:
+            _collect_strings(v, out, keys, depth + 1)
+    elif keys is None and isinstance(value, str):
+        out.append(value)
+
+
+def _json_values(script: str):
+    """Objetos JSON de un <script>: el bloque completo o las asignaciones window.X = {...}."""
+    stripped = script.strip()
+    if stripped[:1] in "{[":
+        try:
+            yield json.loads(stripped)
+            return
+        except ValueError:
+            pass
+    decoder = json.JSONDecoder()
+    for m in _STATE_ASSIGN_RE.finditer(script):
+        try:
+            yield decoder.raw_decode(script, m.end())[0]
+        except ValueError:  # objeto de JavaScript que no es JSON válido
+            continue
+
+
+def _declared_text(html: str, visible: str) -> str:
+    """Texto que la página declara aparte del visible.
+
+    - meta description y og:description;
+    - datos estructurados JSON-LD (productos, noticias, preguntas y respuestas, reseñas);
+    - si casi no hay texto visible (página armada con JavaScript), el estado inicial que la
+      aplicación trae embebido: __NEXT_DATA__, __PRELOADED_STATE__, window.runParams...
+
+    Solo se agregan frases que no están ya en el texto visible.
+    """
+    spa = len(visible) < _SPA_PAGE_CHARS
+    found: list[tuple[str, int]] = []  # (cadena, longitud mínima para aceptarla)
+    for tag in _META_RE.findall(html[:400000]):
+        attrs = _tag_attrs(tag)
+        name = (attrs.get("name") or attrs.get("property") or "").lower()
+        if name in _META_TEXT_NAMES and attrs.get("content"):
+            found.append((attrs["content"], 40))
+
+    for attrs_raw, body in _SCRIPT_RE.findall(html):
+        type_match = _TYPE_ATTR_RE.search(attrs_raw)
+        script_type = type_match.group(1).lower() if type_match else ""
+        if script_type == "application/ld+json":
+            keys, min_chars = _LD_TEXT_KEYS, 40
+        elif spa and script_type in _STATE_SCRIPT_TYPES:
+            keys, min_chars = None, 80
+        else:
+            continue
+        strings: list[str] = []
+        for value in _json_values(body):
+            _collect_strings(value, strings, keys)
+        found.extend((s, min_chars) for s in strings)
+
+    # Solo letras y números: "frase uno. | Frase dos" (og:description) equivale a "frase uno.\nFrase dos".
+    flat_visible = _NON_WORD_RE.sub(" ", visible).lower()
+    seen: set[str] = set()
+    parts: list[str] = []
+    size = 0
+    for raw, min_chars in found:
+        text = _as_prose(raw, min_chars)
+        if not text:
+            continue
+        key = _NON_WORD_RE.sub(" ", text[:160]).lower().strip()
+        if key in seen or key in flat_visible:
+            continue
+        seen.add(key)
+        parts.append(text)
+        size += len(text)
+        if size >= _MAX_EXTRA_CHARS:
+            break
+    return "\n".join(parts)
+
+
+def extract_page_text(html: str) -> tuple[str, str]:
+    """(texto visible, texto declarado por la página para buscadores o embebido por su JavaScript)."""
+    visible = _visible_text(html)
+    return visible, _declared_text(html, visible)
+
+
+def extract_text_from_html(html: str) -> str:
+    visible, declared = extract_page_text(html)
+    return "\n".join(t for t in (visible, declared) if t)[:MAX_PAGE_CHARS]
+
+
 def citation_pdf_url(html: str, base_url: str) -> str | None:
     """Enlace al PDF completo que declaran DSpace, OJS y otros repositorios (etiqueta citation_pdf_url)."""
     for tag in _META_RE.findall(html[:400000]):
-        attrs = {m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3) or "")
-                 for m in _ATTR_RE.finditer(tag)}
+        attrs = _tag_attrs(tag)
         if (attrs.get("name") or "").lower() == "citation_pdf_url" and attrs.get("content"):
             try:
                 return urljoin(base_url, unescape(attrs["content"].strip()))
@@ -576,7 +767,7 @@ def _extract_pdf_bytes(content: bytes) -> str:
 
 
 async def _download(url: str):
-    """Descarga cruda. Devuelve (estado, content_type, cuerpo, codificación, url_final) o None si falló."""
+    """Descarga cruda. Devuelve (estado, código, content_type, cuerpo, codificación, url_final) o None si falló."""
     client = await get_client()
     try:
         async with client.stream("GET", url) as response:
@@ -584,7 +775,7 @@ async def _download(url: str):
             final_url = str(response.url)
             if 400 <= status < 500 and status not in (408, 425, 429):
                 # Error permanente (404, 403, 410...): no se reintenta; se usa el fragmento del buscador.
-                return "gone", "", b"", "", final_url
+                return "gone", status, "", b"", "", final_url
             response.raise_for_status()
             content_type = response.headers.get("content-type", "").lower()
             chunks: list[bytes] = []
@@ -594,14 +785,60 @@ async def _download(url: str):
                 if size > MAX_PAGE_BYTES:
                     break
                 chunks.append(chunk)
-            return "ok", content_type, b"".join(chunks), response.encoding or "utf-8", final_url
+            return "ok", status, content_type, b"".join(chunks), response.encoding or "utf-8", final_url
     except Exception as exc:
         logger.debug("fetch failed %s: %s", url, exc)
         return None
 
 
-async def _fetch_uncached(url: str, follow_pdf: bool) -> str | None:
-    """Descarga y extrae el texto sin usar la caché. None si no se pudo (se reintentará)."""
+def _clean_reader_text(raw: str) -> str:
+    """Texto devuelto por el lector (markdown): sin cabecera, imágenes ni direcciones de enlaces."""
+    text = _READER_HEADER_RE.sub("", raw or "")
+    text = _MD_LINK_RE.sub(r"\1", _MD_IMAGE_RE.sub(" ", text))
+    lines = (re.sub(r"[ \t\r\f\v]+", " ", line).strip(" #*>|") for line in sanitize_text(text).split("\n"))
+    return "\n".join(line for line in lines if len(line) >= 25)[:MAX_PAGE_CHARS]
+
+
+async def read_with_browser(url: str) -> str | None:
+    """Texto de la página renderizada por el lector con navegador (PAGE_READER_URL).
+
+    None si no hay lector, está en pausa, sin turno o falló (la página se reintentará); ""
+    si el lector tampoco pudo abrirla (el sitio lo bloqueó).
+    """
+    if not PAGE_READER_URL:
+        return None
+
+    async def request() -> str | None:
+        client = await get_api_client()
+        headers = {"Accept": "text/plain", "X-Return-Format": "text"}
+        if PAGE_READER_KEY:
+            headers["Authorization"] = f"Bearer {PAGE_READER_KEY}"
+        try:
+            r = await client.get(f"{PAGE_READER_URL}{url}", headers=headers,
+                                 timeout=httpx.Timeout(25.0, connect=8.0))
+        except Exception as exc:
+            logger.info("lector con navegador falló (%s): %s", url, exc)
+            return None
+        if r.status_code in (402, 429) or r.status_code >= 500:
+            logger.info("lector con navegador respondió %s (%s)", r.status_code, url)
+            return None
+        if r.status_code != 200 or "Target URL returned error" in r.text[:2000]:
+            return ""  # el sitio también rechazó al navegador
+        return _clean_reader_text(r.text)
+
+    try:
+        if not await traffic.take_quota("reader"):
+            return None
+        return await traffic.call("reader", request)
+    except (traffic.Unavailable, traffic.Busy):
+        return None
+
+
+async def _fetch_uncached(url: str, follow_pdf: bool, use_reader: bool = True) -> str | None:
+    """Descarga y extrae el texto sin usar la caché. None si no se pudo (se reintentará).
+
+    use_reader: si la página llega bloqueada o vacía, leerla con el navegador remoto (PAGE_READER_URL).
+    """
     host = urlsplit(url).netloc.lower()
     try:
         # Turno por sitio (no saturar un mismo servidor) y del total de descargas del servidor.
@@ -614,8 +851,11 @@ async def _fetch_uncached(url: str, follow_pdf: bool) -> str | None:
         return None
     if fetched is None:
         return None
-    state, content_type, body, encoding, final_url = fetched
+    state, status, content_type, body, encoding, final_url = fetched
     if state == "gone":
+        if status in _BLOCKED_STATUSES and PAGE_READER_URL and use_reader:
+            # El sitio rechaza la descarga directa (antibots): se intenta con un navegador.
+            return await read_with_browser(url)
         return ""
 
     if "pdf" in content_type or body[:5] == b"%PDF-":
@@ -627,15 +867,23 @@ async def _fetch_uncached(url: str, follow_pdf: bool) -> str | None:
             decoded = body.decode("utf-8", errors="replace")
         if "text/plain" in content_type:
             return decoded[:MAX_PAGE_CHARS]
-        text = await asyncio.to_thread(extract_text_from_html, decoded)
-        if follow_pdf and len(text) < _LANDING_PAGE_CHARS:
+        visible, declared = await asyncio.to_thread(extract_page_text, decoded)
+        text = "\n".join(t for t in (visible, declared) if t)[:MAX_PAGE_CHARS]
+        if follow_pdf and len(visible) < _LANDING_PAGE_CHARS:
             # Ficha de tesis o artículo: el texto completo está en el PDF enlazado.
             pdf_url = citation_pdf_url(decoded, final_url)
             pdf_key = normalize_url(pdf_url or "")
             if pdf_key and pdf_key not in (normalize_url(url), normalize_url(final_url)):
-                pdf_text = await traffic.single_flight(f"pdf|{pdf_url}", lambda: _fetch_uncached(pdf_url, False))
+                pdf_text = await traffic.single_flight(f"pdf|{pdf_url}", lambda: _fetch_uncached(pdf_url, False, False))
                 if pdf_text and len(pdf_text) > len(text):
                     text = f"{text}\n\n{pdf_text}"[:MAX_PAGE_CHARS]
+        if PAGE_READER_URL and use_reader and len(text) < _EMPTY_PAGE_CHARS:
+            # Página armada con JavaScript (AliExpress, Temu...): llega casi vacía.
+            rendered = await read_with_browser(url)
+            if rendered is None:
+                return None  # el lector no respondió: no se guarda la página vacía, se reintentará
+            if len(rendered) > len(text):
+                text = rendered
         return text
     return ""
 
@@ -649,7 +897,9 @@ async def fetch_page_text(url: str) -> str | None:
         return await wikipedia_article_text(wiki.group(1), unquote(parsed.path[len("/wiki/"):]).replace("_", " "))
 
     cached = await cache.aget_page(url)
-    if cached is not None:
+    # Con lector configurado, una página guardada vacía (bloqueada o armada con JavaScript) se
+    # vuelve a intentar: así activar el lector sirve también para las fuentes ya vistas.
+    if cached is not None and (cached.strip() or not PAGE_READER_URL):
         return sanitize_text(cached)  # la caché puede tener textos guardados antes de limpiarlos
 
     if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
