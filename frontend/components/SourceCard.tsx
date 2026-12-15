@@ -13,6 +13,9 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
   tienda: "Tienda en línea",
   tareas: "Sitio de tareas",
   foro: "Foro, blog o red social",
+  educativo: "Sitio educativo",
+  noticias: "Noticias",
+  gobierno: "Gobierno u organismo público",
 }
 
 export const SourceCard = memo(function SourceCard({

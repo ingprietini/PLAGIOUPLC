@@ -53,6 +53,8 @@ export interface AnalysisStats {
   similarity_by_type?: Record<string, { label: string; similarity: number }>
   reliability?: "alta" | "media" | "baja"
   reliability_note?: string
+  /** ningún buscador web respondió: el texto no se comparó con páginas web */
+  web_search_failed?: boolean
   evasion?: { invisible_chars: number; homoglyph_words: number }
   search_health?: {
     web_queries: number
@@ -98,7 +100,7 @@ export interface SourceResult {
   verified_full_text?: boolean | null
   quoted_similarity?: number | null
   exclusive_similarity?: number | null
-  source_type?: "web" | "academico" | "wikipedia" | "repositorio" | "tienda" | "tareas" | "foro" | null
+  source_type?: "web" | "academico" | "wikipedia" | "repositorio" | "tienda" | "tareas" | "foro" | "educativo" | "noticias" | "gobierno" | null
   providers?: string[] | null
 }
 

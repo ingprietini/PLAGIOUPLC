@@ -19,6 +19,9 @@ const TYPE_COLORS: Record<string, string> = {
   tienda: "bg-emerald-500",
   tareas: "bg-amber-500",
   foro: "bg-cyan-600",
+  educativo: "bg-lime-500",
+  noticias: "bg-indigo-500",
+  gobierno: "bg-slate-500",
 }
 
 const SEARCH_NAMES: Record<string, string> = {
@@ -55,6 +58,9 @@ export const PlagiarismStats = memo(function PlagiarismStats({
   const evasion = stats.evasion
   const evasionDetected = !!evasion && (evasion.homoglyph_words > 0 || evasion.invisible_chars > 0)
   const health = stats.search_health
+  // Análisis anteriores no traen la marca: se deduce de las consultas web respondidas.
+  const webSearchFailed =
+    stats.web_search_failed ?? (!!health && health.web_queries > 0 && health.web_queries_ok === 0)
   const enginesOk = health
     ? [
         ...Object.entries(health.keyed ?? {}).filter(([, s]) => s.ok > 0).map(([name]) => name),
@@ -67,12 +73,26 @@ export const PlagiarismStats = memo(function PlagiarismStats({
 
   return (
     <div className="space-y-4">
+      {webSearchFailed && (
+        <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900">
+          <p className="font-semibold">Este análisis no pudo buscar en internet</p>
+          <p className="mt-1 text-xs">
+            Ningún buscador web respondió, así que el texto solo se comparó con Wikipedia, bases académicas,
+            repositorios de tesis y fuentes ya conocidas. La similitud puede estar muy por debajo de la real:
+            un porcentaje bajo aquí no significa que el texto sea original.
+          </p>
+        </div>
+      )}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between">
               <p className="text-sm text-gray-500">Similitud global</p>
-              <Badge variant={similarityColor}>{similarityLabel}</Badge>
+              {webSearchFailed ? (
+                <Badge variant="danger">Sin búsqueda web</Badge>
+              ) : (
+                <Badge variant={similarityColor}>{similarityLabel}</Badge>
+              )}
             </div>
             <p className="mt-2 text-2xl font-bold">{stats.overall_similarity}%</p>
             <p className="text-xs text-gray-500">

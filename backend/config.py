@@ -38,7 +38,8 @@ SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "multi")  # multi | google (API de Go
 # Consultas simultáneas de un mismo análisis. El ritmo total por buscador (compartido por
 # todos los análisis) se ajusta con PROVIDER_LIMITS.
 SEARCH_CONCURRENCY = _int("SEARCH_CONCURRENCY", 3)
-MAX_RESULTS_PER_QUERY = _int("MAX_RESULTS_PER_QUERY", 6)
+# Resultados por consulta: con Serper y Google CSE, hasta 10 cuestan lo mismo que 1.
+MAX_RESULTS_PER_QUERY = _int("MAX_RESULTS_PER_QUERY", 10)
 # Pasada 1: consultas repartidas uniformemente por todo el documento.
 MAX_QUERIES_PASS1 = _int("MAX_QUERIES_PASS1", 40)
 # Pasada 3: consultas dirigidas a oraciones que aún no tienen fuente.
@@ -81,19 +82,23 @@ MAX_WIKI_PHRASE_QUERIES = _int("MAX_WIKI_PHRASE_QUERIES", 30)
 # En páginas de repositorios y revistas, seguir la etiqueta citation_pdf_url para leer el PDF completo.
 FOLLOW_PDF_LINKS = os.getenv("FOLLOW_PDF_LINKS", "true").lower() != "false"
 
-# --- Sitios no académicos: tiendas, sitios de tareas, foros y blogs ---
-# Además de la búsqueda general, se busca de forma dirigida (operador site:) en estos sitios:
-# una ficha de Mercado Libre o un trabajo subido a Studocu casi nunca sale entre los primeros
-# resultados aunque contenga el texto. Vacío = sin búsqueda dirigida.
-# Cada oración elegida se busca en un grupo de sitios (por turnos). Por defecto, 3 grupos de 10
-# (ver SITES_PER_QUERY): tiendas en línea; sitios de tareas; blogs, foros y otros.
+# --- Búsqueda dirigida a sitios: tiendas, tareas, foros, sitios educativos, noticias, gobierno ---
+# La búsqueda general no se limita a ningún tipo de sitio: devuelve artículos, tiendas, blogs,
+# foros, noticias o cualquier otra página. Además, se busca de forma dirigida (operador site:) en
+# estos sitios, porque una ficha de Mercado Libre o un trabajo subido a Studocu casi nunca sale
+# entre los primeros resultados aunque contenga el texto. Vacío = sin búsqueda dirigida.
+# Cada oración elegida se busca en un grupo de sitios (por turnos). Por defecto, 4 grupos de 10
+# (ver SITES_PER_QUERY): tiendas en línea; sitios de tareas; blogs, foros y documentos;
+# sitios educativos, noticias y gobierno.
 _DEFAULT_SITE_SEARCH = (
     "mercadolibre.com.pe,aliexpress.com,amazon.com,falabella.com.pe,temu.com,shein.com,"
     "mercadolibre.com.mx,mercadolibre.com.ar,mercadolibre.com.co,ebay.com,"
     "studocu.com,scribd.com,monografias.com,buenastareas.com,slideshare.net,brainly.lat,"
     "clubensayos.com,rincondelvago.com,docsity.com,coursehero.com,"
     "blogspot.com,wordpress.com,medium.com,reddit.com,quora.com,taringa.net,"
-    "issuu.com,pdfcoffee.com,ripley.com.pe,alibaba.com"
+    "issuu.com,pdfcoffee.com,linkedin.com,wikihow.com,"
+    "significados.com,concepto.de,lifeder.com,todamateria.com,gestiopolis.com,"
+    "economipedia.com,gob.pe,elcomercio.pe,rpp.pe,infobae.com"
 )
 SITE_SEARCH_DOMAINS = [d.strip().lower() for d in os.getenv("SITE_SEARCH_DOMAINS", _DEFAULT_SITE_SEARCH).split(",")
                        if d.strip()]
@@ -101,10 +106,10 @@ SITE_SEARCH_DOMAINS = [d.strip().lower() for d in os.getenv("SITE_SEARCH_DOMAINS
 # oración + 10 sitios + 9 OR = 31, dentro del máximo de 32 palabras de Google. Los buscadores sin
 # clave no aceptan OR: con ellos cada consulta va a un solo sitio del grupo, por turnos.
 SITES_PER_QUERY = _int("SITES_PER_QUERY", 10)
-MAX_SITE_QUERIES = _int("MAX_SITE_QUERIES", 15)   # consultas dirigidas de la pasada 1 (la pasada 3 hace la mitad)
+MAX_SITE_QUERIES = _int("MAX_SITE_QUERIES", 20)   # consultas dirigidas de la pasada 1 (la pasada 3 hace la mitad)
 # Páginas halladas en esos sitios que se descargan con cupo propio, para que los muchos
 # artículos de la búsqueda general no las dejen fuera.
-MAX_SITE_SOURCES = _int("MAX_SITE_SOURCES", 12)
+MAX_SITE_SOURCES = _int("MAX_SITE_SOURCES", 20)
 
 # Lector de páginas con navegador (opcional), para páginas que llegan vacías porque se arman con
 # JavaScript (AliExpress, Temu...) o que rechazan la descarga directa (403). Formato de Jina
@@ -137,7 +142,7 @@ DB_POOL_SIZE = _int("DB_POOL_SIZE", 5)
 CACHE_CLEANUP_HOURS = _float("CACHE_CLEANUP_HOURS", 12.0)
 
 # --- Descarga de páginas ---
-MAX_SOURCES_TO_CHECK = _int("MAX_SOURCES_TO_CHECK", 60)
+MAX_SOURCES_TO_CHECK = _int("MAX_SOURCES_TO_CHECK", 100)
 FETCH_CONCURRENCY = _int("FETCH_CONCURRENCY", 6)
 FETCH_TIMEOUT = _float("FETCH_TIMEOUT", 15.0)
 MAX_PAGE_BYTES = _int("MAX_PAGE_BYTES", 6 * 1024 * 1024)

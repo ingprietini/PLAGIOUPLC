@@ -56,6 +56,24 @@ def _xml_safe(value: str | None) -> str:
     return _XML_UNSAFE_RE.sub(" ", value or "")
 
 
+def _search_warning(stats: dict) -> str | None:
+    """Advertencia para el informe si el análisis no pudo buscar en internet."""
+    failed = stats.get("web_search_failed")
+    if failed is None:  # análisis anteriores: se deduce de las consultas web respondidas
+        health = stats.get("search_health") or {}
+        failed = bool(health.get("web_queries")) and not health.get("web_queries_ok")
+    if not failed:
+        return None
+    return ("Advertencia: este análisis no pudo buscar en internet (ningún buscador web respondió). "
+            "El texto solo se comparó con Wikipedia, bases académicas, repositorios y fuentes ya conocidas: "
+            "la similitud puede estar muy por debajo de la real.")
+
+
+def _reliability_line(stats: dict) -> list[str]:
+    reliability = stats.get("reliability")
+    return [f"Confiabilidad de la búsqueda: {reliability}"] if reliability else []
+
+
 def _segment_excerpt(segment) -> str:
     if isinstance(segment, str):
         return _xml_safe(segment.strip())
@@ -252,7 +270,8 @@ _diag_lock = asyncio.Lock()
 async def _probe_providers() -> dict:
     """Prueba cada proveedor directamente (sin caché ni pausas), para diagnosticar bloqueos."""
     from ddgs import DDGS
-    from config import OPENALEX_API_KEY, PAGE_READER_URL, SEARCH_WEB_ENGINES, SEARXNG_URL, SERPER_API_KEY
+    from config import (BRAVE_API_KEY, GOOGLE_API_KEY, GOOGLE_CSE_ID, OPENALEX_API_KEY, PAGE_READER_URL,
+                        SEARCH_WEB_ENGINES, SEARXNG_URL, SERPER_API_KEY)
     from plagiarism import search as search_mod
 
     query = "En un lugar de la Mancha de cuyo nombre no quiero acordarme no ha mucho tiempo que vivía un hidalgo"
@@ -307,6 +326,20 @@ async def _probe_providers() -> dict:
         except Exception as exc:
             apis["serper"] = {"ok": False, "error": str(exc)[:160]}
     report["apis"] = apis
+
+    # Qué falta configurar, en palabras: sin búsqueda web los análisis dan porcentajes muy bajos.
+    advice = []
+    keyed = bool(SERPER_API_KEY or BRAVE_API_KEY or (GOOGLE_API_KEY and GOOGLE_CSE_ID) or SEARXNG_URL)
+    if not keyed and not any(e.get("ok") for e in report["web"].values()):
+        advice.append("Ningún buscador web responde desde este servidor y no hay una API de búsqueda con clave: "
+                      "los análisis no se comparan con páginas web y dan porcentajes muy bajos (a menudo 0%). "
+                      "Configura SERPER_API_KEY (https://serper.dev).")
+    if SERPER_API_KEY and not apis.get("serper", {}).get("ok"):
+        advice.append("SERPER_API_KEY no funciona: revisa la clave o los créditos en https://serper.dev.")
+    if apis.get("openalex", {}).get("status") == 429 and not OPENALEX_API_KEY:
+        advice.append("OpenAlex limita a los servidores sin clave: configura OPENALEX_API_KEY "
+                      "(gratuita en https://openalex.org/settings/api).")
+    report["advice"] = advice
     return report
 
 
@@ -491,6 +524,9 @@ def download_analysis_report_docx(analysis_id: str, db: Session = Depends(get_db
     doc.add_paragraph(f"Fecha: {analysis.completed_at.isoformat() if analysis.completed_at else datetime.utcnow().isoformat()}")
 
     doc.add_heading("Estadísticas principales", level=1)
+    warning = _search_warning(stats)
+    if warning:
+        doc.add_paragraph().add_run(warning).bold = True
     stats_lines = [
         f"Palabras analizadas: {analysis.word_count}",
         f"Fuentes consultadas: {stats.get('sources_checked', 0)}",
@@ -499,6 +535,7 @@ def download_analysis_report_docx(analysis_id: str, db: Session = Depends(get_db
         f"Similitud máxima: {stats.get('max_similarity', 0)}%",
         f"Similitud promedio (sobre umbral): {stats.get('avg_similarity', 0)}%",
         f"Fuentes sobre umbral: {stats.get('sources_above_threshold', 0)}",
+        *_reliability_line(stats),
     ]
     for line in stats_lines:
         doc.add_paragraph(line, style="List Bullet")
@@ -639,6 +676,10 @@ def download_analysis_report_pdf(analysis_id: str, db: Session = Depends(get_db)
     story.append(Spacer(1, 8))
 
     story.append(Paragraph("Estadísticas principales", styles["Heading2"]))
+    warning = _search_warning(stats)
+    if warning:
+        story.append(Paragraph(f"<b>{warning}</b>", body))
+        story.append(Spacer(1, 4))
     stats_lines = [
         f"Palabras analizadas: {analysis.word_count}",
         f"Fuentes consultadas: {stats.get('sources_checked', 0)}",
@@ -647,6 +688,7 @@ def download_analysis_report_pdf(analysis_id: str, db: Session = Depends(get_db)
         f"Similitud máxima: {stats.get('max_similarity', 0)}%",
         f"Similitud promedio (sobre umbral): {stats.get('avg_similarity', 0)}%",
         f"Fuentes sobre umbral: {stats.get('sources_above_threshold', 0)}",
+        *_reliability_line(stats),
     ]
     for line in stats_lines:
         story.append(Paragraph(f"- {line}", body))

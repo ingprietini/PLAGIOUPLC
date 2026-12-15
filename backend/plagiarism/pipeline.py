@@ -117,6 +117,18 @@ _ACADEMIC_HOST_HINTS = (
     "revistas", "journal", "ojs", "tesis", "thesis", "alicia.concytec", "renati", "redib", "latindex",
     "lareferencia",
 )
+# Palabras completas de la ruta que indican una publicación (DSpace, OJS, repositorios). Se comparan
+# palabras y no fragmentos: "tesis" no debe coincidir con "fotosintesis" o "hipotesis".
+_ACADEMIC_PATH_WORDS = {"tesis", "thesis", "theses", "journal", "journals", "revistas", "ojs", "repositorio",
+                        "repository", "bitstream", "handle"}
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _academic_url(url: str) -> bool:
+    parts = urlsplit(url.lower())
+    if any(h in parts.netloc for h in _ACADEMIC_HOST_HINTS):
+        return True
+    return bool(set(_WORD_SPLIT_RE.split(parts.path)) & _ACADEMIC_PATH_WORDS)
 SOURCE_TYPE_LABELS = {"web": "Internet", "academico": "Publicaciones académicas", "wikipedia": "Wikipedia",
                       "repositorio": "Documentos previos", **sites.SITE_TYPE_LABELS}
 # Google (Serper, CSE) acepta "(site:a OR site:b ...)" en una consulta; los demás buscadores, un sitio.
@@ -159,14 +171,14 @@ class Candidate:
             return "wikipedia"
         if self.academic or self.providers & _ACADEMIC_PROVIDERS:
             return "academico"
-        # Antes que las pistas académicas de la URL: una ficha de producto o un documento de
-        # Studocu puede tener "journal" o "tesis" en la dirección.
+        # Tiendas, tareas y foros van antes que las pistas académicas de la URL: una ficha de
+        # producto o un documento de Studocu puede tener "journal" o "tesis" en la dirección.
         category = sites.host_category(host)
-        if category:
+        if category in sites.CATEGORIES_BEFORE_ACADEMIC:
             return category
-        if any(h in self.url.lower() for h in _ACADEMIC_HOST_HINTS):
+        if _academic_url(self.url):
             return "academico"
-        return "web"
+        return category or "web"
 
     @property
     def needs_fetch(self) -> bool:
@@ -951,6 +963,10 @@ class _Analysis:
             return "alta", "Los buscadores respondieron a la mayoría de las consultas."
         if ratio >= 0.35:
             return "media", "Algunos buscadores no respondieron; podrían faltar fuentes." + busy_note
+        if self.web_queries_total and not self.web_queries_ok and api_ok:
+            return "baja", ("No se pudo buscar en internet: ningún buscador web respondió. El texto solo se comparó "
+                            "con Wikipedia, bases académicas, repositorios y fuentes ya conocidas, así que el "
+                            "porcentaje puede estar muy por debajo del real." + busy_note)
         if api_ok:
             return "baja", ("Los buscadores web no respondieron; solo se revisaron bases académicas, repositorios, "
                             "Wikipedia y fuentes ya conocidas. El porcentaje puede estar subestimado." + busy_note)
@@ -1004,6 +1020,11 @@ class _Analysis:
         flagged = [s for s in sources if s["similarity"] >= SOURCE_FLAG_COVERAGE]
         overall = pct(len(exact_all | para_all))
         reliability, reliability_note = self._reliability()
+        web_search_failed = bool(self.web_queries_total and not self.web_queries_ok)
+        if web_search_failed:
+            logger.warning("análisis sin búsqueda web: 0 de %d consultas respondidas. Sin una API con clave "
+                           "(SERPER_API_KEY) los buscadores gratuitos suelen bloquear la IP del servidor.",
+                           self.web_queries_total)
         stats = {
             "overall_similarity": overall,
             "originality": round(100 - overall, 2),
@@ -1024,6 +1045,7 @@ class _Analysis:
             "evasion": self.evasion,
             "reliability": reliability,
             "reliability_note": reliability_note,
+            "web_search_failed": web_search_failed,
             "search_health": {
                 "web_queries": self.web_queries_total,
                 "web_queries_ok": self.web_queries_ok,
