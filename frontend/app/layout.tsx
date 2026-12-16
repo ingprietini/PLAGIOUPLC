@@ -4,8 +4,11 @@ import "./globals.css"
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" })
 
+const DEVELOPERS = ["Manuel Valencia de la O", "Carlos Adrian Ruiz Ocampo"]
+
 export const metadata: Metadata = {
   title: "AntiPlagio - Detector de Plagio Inteligente",
+  authors: DEVELOPERS.map((name) => ({ name })),
   description:
     "Analiza textos largos, detecta plagio en internet, bases académicas y repositorios de tesis, y obtén estadísticas, fuentes y sugerencias para mejorar tu escritura.",
   keywords: ["plagio", "detector de plagio", "antiplagio", "originalidad", "tesis", "similitud"],
@@ -25,6 +28,7 @@ const jsonLd = {
   operatingSystem: "Web",
   description:
     "Detector de plagio inteligente con análisis de similitud, búsqueda web, repositorios académicos y sugerencias de mejora.",
+  author: DEVELOPERS.map((name) => ({ "@type": "Person", name })),
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -52,6 +56,15 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </div>
         </nav>
         <main>{children}</main>
+        <footer className="mt-12 border-t border-gray-200 bg-white">
+          <div className="mx-auto flex max-w-7xl flex-col gap-1 px-4 py-6 text-sm text-gray-500 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
+            <p>AntiPlagio · Detector de plagio inteligente</p>
+            <p>
+              Desarrollado por <span className="font-medium text-gray-700">{DEVELOPERS[0]}</span> y{" "}
+              <span className="font-medium text-gray-700">{DEVELOPERS[1]}</span>
+            </p>
+          </div>
+        </footer>
       </body>
     </html>
   )

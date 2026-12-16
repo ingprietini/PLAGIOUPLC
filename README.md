@@ -17,6 +17,7 @@ Detector de plagio inteligente para textos largos (hasta 100,000 palabras). Anal
 - [Configuración](#configuración)
 - [Solución de problemas](#solución-de-problemas)
 - [Estructura del proyecto](#estructura-del-proyecto)
+- [Desarrolladores](#desarrolladores)
 
 ---
 
@@ -723,6 +724,13 @@ La base de datos por defecto se configura en `backend/config.py` como
 `sqlite:///./data/antiplagio.db`; la ruta relativa se resuelve desde el directorio
 de ejecución del backend. En producción se usa Postgres mediante `DATABASE_URL` o
 `POSTGRES_URL`.
+
+---
+
+## Desarrolladores
+
+- Manuel Valencia de la O
+- Carlos Adrian Ruiz Ocampo
 
 ---
 
