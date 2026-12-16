@@ -565,7 +565,16 @@ compartido cuando recibe muchas consultas. En Render se ve como "Consultas web r
     internos, y se comparan las más relacionadas. Se respeta `robots.txt` y el ritmo por sitio.
     No se escanean tiendas, sitios de tareas, repositorios ni redes sociales: ya se buscan con
     `site:` o con sus APIs.
-11. **Orden de descarga**. Con más candidatos que `MAX_SOURCES_TO_CHECK`, se descargan primero los
+11. **Páginas que piden iniciar sesión** (Mercado Libre redirige a los programas a una pantalla de
+    verificación de cuenta). No se comparan ni se intenta saltar ese control, tampoco con
+    `PAGE_READER_URL`. Se compara lo que los buscadores muestran de la página: cada consulta que la
+    devuelve aporta otro fragmento, y en la pasada 3 se hacen hasta 8 búsquedas `site:` más en ese
+    sitio para reunir más fragmentos. La fuente aparece marcada ("el sitio pide iniciar sesión") porque
+    puede contener más texto copiado del que se pudo confirmar.
+12. **Sitios indicados por el usuario** (`scan_sites`): además del escaneo, se busca el texto dentro de
+    ellos con `site:` (`MAX_USER_SITE_QUERIES`). Así se encuentran también páginas de tiendas y de
+    sitios que piden iniciar sesión, que no se pueden escanear.
+13. **Orden de descarga**. Con más candidatos que `MAX_SOURCES_TO_CHECK`, se descargan primero los
     enlaces citados, luego las páginas cuyo fragmento del buscador ya contiene frases del
     documento, las que aparecen en varias búsquedas y los primeros resultados de cada consulta.
 
@@ -603,6 +612,7 @@ Además, todas las peticiones pasan por `plagiarism/traffic.py`:
 | `MAX_SCAN_PAGES_PER_SITE` | `10` | Páginas relacionadas de cada sitio escaneado que se comparan |
 | `MAX_USER_SCAN_SITES` | `5` | Sitios que el usuario puede pedir escanear |
 | `MAX_USER_SCAN_PAGES` | `15` | Páginas relacionadas de cada sitio indicado por el usuario que se comparan |
+| `MAX_USER_SITE_QUERIES` | `8` | Búsquedas `site:` en total a los sitios indicados por el usuario (encuentran páginas de tiendas o que piden iniciar sesión) |
 | `PAGE_READER_URL` / `PAGE_READER_KEY` | — | Lector con navegador para páginas armadas con JavaScript o protegidas, con el formato de [Jina Reader](https://jina.ai/reader/) (p. ej. `https://r.jina.ai/` o una instancia propia). Recibe solo la URL de la fuente. Ritmo: `PROVIDER_LIMITS=reader=...`; cupo diario: `PROVIDER_DAILY_LIMITS=reader=...` |
 | `ENABLE_LOCAL_INDEX` | `true` | Índice local de fuentes |
 | `LOCAL_INDEX_MAX_CANDIDATES` | `25` | Fuentes del índice que se revisan por análisis |
@@ -650,6 +660,7 @@ Fijos en `config.py`: `MAX_WORD_LIMIT` (100 000 palabras) y `MAX_UPLOAD_SIZE` (5
 | Los análisis o la caché desaparecen en Render | El backend usa SQLite y el disco de Render es efímero | Configura `DATABASE_URL` con Postgres (ver [Base de datos en producción](#base-de-datos-en-producción-render)) |
 | `No module named 'psycopg2'` | Dependencias del backend desactualizadas | `python -m pip install -r backend/requirements.txt` |
 | "Consultas web respondidas" baja (p. ej. 17/40) | Los buscadores sin clave bloquean la IP del servidor | Configura `SERPER_API_KEY` o `BRAVE_API_KEY`; revisa `GET /api/diagnostics/search` |
+| No se detecta texto copiado de una ficha de Mercado Libre | Mercado Libre pide iniciar sesión a los programas: solo se compara lo que muestran los buscadores, y sin clave cada búsqueda dirigida cubre un solo sitio | Escribe `mercadolibre.com.mx` (o el país que corresponda) en "Escanear también estos sitios web"; configura `SERPER_API_KEY` |
 | No se detecta texto copiado de AliExpress, Temu u otra tienda | La página se arma con JavaScript o bloquea la descarga directa: solo se compara el fragmento del buscador | Configura `PAGE_READER_URL`; agrega el sitio a `SITE_SEARCH_DOMAINS` si no está |
 | Brave aparece en pausa en el diagnóstico | Brave cifra sus enlaces (`/go/v1/...`) y ddgs no puede leerlos | Es esperado; las consultas pasan a los demás buscadores |
 | "Tu análisis está en cola" | Ya hay `MAX_CONCURRENT_ANALYSES` análisis en curso | Es esperado con muchos usuarios; con más CPU, sube `MAX_CONCURRENT_ANALYSES` |

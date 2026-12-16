@@ -254,10 +254,10 @@ def _save_results(analysis_id: str, sources: list[dict], suggestions: list[dict]
         for src in sources:
             payload = {
                 "segments": src.get("matching_segments", []),
-                "metrics": {k: src[k] for k in (
+                "metrics": {k: src.get(k) for k in (
                     "exact_similarity", "paraphrase_similarity", "matched_words", "longest_match_words",
                     "source_word_count", "verified_full_text", "quoted_similarity", "exclusive_similarity",
-                    "source_type", "providers",
+                    "source_type", "providers", "login_required",
                 )},
             }
             db.add(Source(

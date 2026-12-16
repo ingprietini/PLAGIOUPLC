@@ -206,7 +206,8 @@ export const PlagiarismStats = memo(function PlagiarismStats({
               </div>
             )}
 
-            {(checked.length > 0 || (scan && (scan.cited_links > 0 || scan.sites.length > 0))) && (
+            {(checked.length > 0 ||
+              (scan && (scan.cited_links > 0 || scan.sites.length > 0 || (scan.login_sites?.length ?? 0) > 0))) && (
               <div>
                 <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">Qué se revisó</p>
                 {checked.length > 0 && (
@@ -226,6 +227,13 @@ export const PlagiarismStats = memo(function PlagiarismStats({
                   <p className="mt-2 text-xs text-gray-600">
                     Enlaces citados en tu documento: <b>{scan.cited_checked}</b> de {scan.cited_links} comparados
                     {scan.cited_matched > 0 && `, ${scan.cited_matched} con coincidencias`}.
+                  </p>
+                )}
+                {scan && (scan.login_sites?.length ?? 0) > 0 && (
+                  <p className="mt-2 text-xs text-gray-600">
+                    Piden iniciar sesión o una verificación y no se pudieron leer completas:{" "}
+                    <span className="font-medium text-gray-800">{scan.login_sites!.join(", ")}</span>. De sus páginas se
+                    comparó lo que muestran los buscadores, así que pueden tener más texto copiado.
                   </p>
                 )}
                 {scan && scan.sites.length > 0 && (

@@ -130,6 +130,9 @@ MAX_SCAN_PAGES_PER_SITE = _int("MAX_SCAN_PAGES_PER_SITE", 10)
 # Sitios que el usuario pide escanear al enviar el documento (campo opcional del formulario).
 MAX_USER_SCAN_SITES = _int("MAX_USER_SCAN_SITES", 5)
 MAX_USER_SCAN_PAGES = _int("MAX_USER_SCAN_PAGES", 15)
+# Búsquedas dirigidas (site:) a los sitios que indica el usuario, en total por análisis. Hallan
+# también páginas que no se pueden escanear ni leer (tiendas, sitios que piden iniciar sesión).
+MAX_USER_SITE_QUERIES = _int("MAX_USER_SITE_QUERIES", 8)
 
 # --- Uso masivo ---
 # Índice local: huellas de todas las páginas que la plataforma ya descargó. Se consulta antes

@@ -93,6 +93,9 @@ def _reliability_line(stats: dict) -> list[str]:
     if scan.get("cited_links"):
         lines.append(f"Enlaces citados en el documento: {scan['cited_links']} "
                      f"({scan.get('cited_checked', 0)} comparados, {scan.get('cited_matched', 0)} con coincidencias)")
+    if scan.get("login_sites"):
+        lines.append("Sitios que piden iniciar sesión o una verificación (se comparó lo que muestran los buscadores de sus páginas): "
+                     + ", ".join(scan["login_sites"]))
     for site in scan.get("sites") or []:
         origin = _SCAN_REASONS.get(site.get("reason") or ("usuario" if site.get("by_user") else "coincidencias"),
                                    "escaneo automático")
@@ -536,6 +539,7 @@ def get_analysis(analysis_id: str, db: Session = Depends(get_db)):
                 "longest_match_words": metrics.get("longest_match_words"),
                 "source_word_count": metrics.get("source_word_count"),
                 "verified_full_text": metrics.get("verified_full_text"),
+                "login_required": metrics.get("login_required"),
                 "quoted_similarity": metrics.get("quoted_similarity"),
                 "exclusive_similarity": metrics.get("exclusive_similarity"),
                 "source_type": metrics.get("source_type"),

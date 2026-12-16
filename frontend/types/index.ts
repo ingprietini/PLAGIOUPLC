@@ -83,6 +83,8 @@ export interface AnalysisStats {
 }
 
 export interface WebScanStats {
+  /** sitios que piden iniciar sesión (se comparó lo que muestran los buscadores de sus páginas) */
+  login_sites?: string[]
   cited_links: number
   cited_checked: number
   cited_matched: number
@@ -124,6 +126,8 @@ export interface SourceResult {
   paraphrase_similarity?: number | null
   matched_words?: number | null
   verified_full_text?: boolean | null
+  /** el sitio pide iniciar sesión: se comparó lo que muestran los buscadores de la página */
+  login_required?: boolean | null
   quoted_similarity?: number | null
   exclusive_similarity?: number | null
   source_type?: "web" | "academico" | "wikipedia" | "repositorio" | "tienda" | "tareas" | "foro" | "educativo" | "noticias" | "gobierno" | null

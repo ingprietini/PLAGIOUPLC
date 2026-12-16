@@ -149,7 +149,10 @@ export const SourceCard = memo(function SourceCard({
               <p className="mt-2 text-[11px] text-gray-500">
                 Literal: {source.exact_similarity ?? 0}% · Paráfrasis: {source.paraphrase_similarity ?? 0}%
                 {source.quoted_similarity ? ` · Citas: ${source.quoted_similarity}%` : ""}
-                {source.verified_full_text === false && " · verificada solo con el fragmento del buscador"}
+                {source.verified_full_text === false &&
+                  (source.login_required
+                    ? " · el sitio pide iniciar sesión o una verificación: se comparó lo que muestran los buscadores de esta página (puede contener más texto copiado)"
+                    : " · verificada solo con el fragmento del buscador")}
               </p>
             )}
           </div>

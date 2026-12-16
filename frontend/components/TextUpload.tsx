@@ -140,7 +140,7 @@ export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadP
         />
         <p className={`mt-1 text-xs ${sitesError ? "text-red-600" : "text-gray-500"}`}>
           {sitesError ??
-            `Hasta ${MAX_SCAN_SITES} sitios separados por comas (escríbelos antes de subir el archivo). Se revisan sus páginas sobre los temas del documento con su buscador interno, su mapa del sitio y sus enlaces, además de la búsqueda en internet. Los enlaces que cita el documento se revisan siempre.`}
+            `Hasta ${MAX_SCAN_SITES} sitios separados por comas (escríbelos antes de subir el archivo). Se busca tu texto dentro de esos sitios y se revisan sus páginas sobre los mismos temas. Sirve también para tiendas como mercadolibre.com.mx: si el sitio pide iniciar sesión, se compara lo que muestran los buscadores. Los enlaces que cita el documento se revisan siempre.`}
         </p>
       </div>
 

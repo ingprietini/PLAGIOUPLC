@@ -78,6 +78,7 @@ from config import (
     MAX_SOURCES_TO_CHECK,
     MAX_USER_SCAN_PAGES,
     MAX_USER_SCAN_SITES,
+    MAX_USER_SITE_QUERIES,
     MAX_WIKI_PHRASE_QUERIES,
     PROVIDER_MAX_WAIT,
     SEARCH_CALL_TIMEOUT,
@@ -95,6 +96,7 @@ from plagiarism.alignment import PreparedDocument, SourceMatch, compare, prepare
 from plagiarism.search import (
     fetch_page_text,
     normalize_url,
+    page_block_reason,
     search_brave_api,
     search_crossref,
     search_google_cse,
@@ -163,6 +165,11 @@ _NAMES = {
 # Proveedores propios: enlace citado en el documento y página hallada al escanear un sitio.
 CITED_PROVIDER = "citado"
 SCAN_PROVIDER = "escaneo"
+_MAX_SNIPPETS = 12  # fragmentos distintos que se guardan por página
+# Búsquedas dirigidas extra (pasada 3) a los sitios donde el texto ya apareció en una página que
+# solo se pudo comparar con los fragmentos del buscador (pide iniciar sesión, bloquea la descarga).
+_FOCUS_QUERIES = 8
+_FOCUS_SITES = 3
 # No se escanean a fondo: plataformas enormes (millones de páginas) o que solo se leen por API.
 _NO_SCAN_HOSTS = (
     "wikipedia.org", "wikimedia.org", "google.com", "youtube.com", "facebook.com", "instagram.com", "twitter.com",
@@ -209,6 +216,31 @@ class Candidate:
     scan_host: str = ""  # sitio escaneado donde se halló (plagiarism.site_scan)
     best_rank: int = 999  # mejor posición en los resultados de una consulta (0 = primero)
     overlap: int | None = None  # huellas del documento en su título y fragmento (calculado al ordenar)
+    snippets: list[str] = field(default_factory=list)  # fragmentos distintos que mostraron los buscadores
+    login_wall: bool = False  # el sitio pide iniciar sesión: se compara lo que muestran los buscadores
+    recheck: bool = False  # llegaron fragmentos nuevos después de compararla
+
+    def add_snippet(self, snippet: str) -> bool:
+        """Guarda un fragmento del buscador si aporta texto nuevo. True si cambió la lista."""
+        text = " ".join((snippet or "").split())[:1500]
+        if not text:
+            return False
+        low = text.lower()
+        for i, old in enumerate(self.snippets):
+            if low in old.lower():
+                return False
+            if old.lower() in low:
+                self.snippets[i] = text
+                return True
+        if len(self.snippets) >= _MAX_SNIPPETS:
+            return False
+        self.snippets.append(text)
+        return True
+
+    @property
+    def snippet_only(self) -> bool:
+        """Se comparó solo con lo que mostraron los buscadores (no se pudo leer la página)."""
+        return len(self.content or "") < 400 and len(self.provided_content) < 400
 
     @property
     def source_type(self) -> str:
@@ -282,6 +314,8 @@ class _Analysis:
         # sitios que pidió el usuario.
         self.cited_links = extract_cited_links(text, MAX_CITED_LINKS) if MAX_CITED_LINKS > 0 else []
         self.user_sites = list(dict.fromkeys(scan_sites or []))[:MAX_USER_SCAN_SITES]
+        self.user_hosts = list(dict.fromkeys(
+            h[4:] if h.startswith("www.") else h for h in (site_scan.site_parts(s)[0] for s in self.user_sites) if h))
         self.keywords, self.scan_queries = self._doc_keywords()
         self.scan_sites_done: list[dict] = []
         self.scanned_hosts: set[str] = set()
@@ -397,6 +431,43 @@ class _Analysis:
             self.site_jobs_made += 1
         return jobs
 
+    def _site_domain(self, host: str) -> str:
+        """Dominio para buscar con site: (articulo.mercadolibre.com.mx -> mercadolibre.com.mx)."""
+        host = (host or "").lower().split(":", 1)[0]
+        for domain in (*SITE_SEARCH_DOMAINS, *self.user_hosts):
+            if host == domain or host.endswith("." + domain):
+                return domain
+        return host[4:] if host.startswith("www.") else host
+
+    def _user_site_jobs(self, indices: list[int], score) -> list[tuple[int, tuple[str, ...], int]]:
+        """Búsquedas dirigidas (site:) a los sitios que indicó el usuario, con oraciones de todo el
+        documento. Encuentran también las páginas que no se pueden escanear: tiendas y sitios que
+        piden iniciar sesión (de esas se compara lo que muestra el buscador)."""
+        if not self.user_hosts or MAX_USER_SITE_QUERIES <= 0:
+            return []
+        picks = _spread_pick(indices, MAX_USER_SITE_QUERIES, score)
+        return [(idx, (self.user_hosts[j % len(self.user_hosts)],), 0) for j, idx in enumerate(picks)]
+
+    def _focus_domains(self) -> list[str]:
+        """Sitios donde el texto ya apareció en una página que solo se pudo comparar con los
+        fragmentos del buscador: más búsquedas ahí reúnen más fragmentos de esa página."""
+        weight: dict[str, int] = {}
+        for url, m in self.matches.items():
+            cand = self.candidates.get(url)
+            if cand is None or not url.startswith("http") or not m.covered_words or not cand.snippet_only:
+                continue
+            domain = self._site_domain(urlsplit(url).netloc)
+            if domain:
+                weight[domain] = weight.get(domain, 0) + len(m.covered_words)
+        return sorted(weight, key=lambda d: (-weight[d], d))[:_FOCUS_SITES]
+
+    def _focus_jobs(self, indices: list[int], score) -> list[tuple[int, tuple[str, ...], int]]:
+        domains = self._focus_domains()
+        if not domains:
+            return []
+        picks = _spread_pick(indices, _FOCUS_QUERIES, score)
+        return [(idx, (domains[j % len(domains)],), 0) for j, idx in enumerate(picks)]
+
     def _content_words(self, idx: int) -> list[tuple[int, str]]:
         """Palabras con contenido de la oración (posición, forma original), sin repetir."""
         s = self.doc.sentences[idx]
@@ -447,6 +518,10 @@ class _Analysis:
             if len(r.get("snippet") or "") > len(cand.snippet):
                 cand.snippet = r["snippet"][:1500]
                 cand.overlap = None
+            # Cada consulta muestra otra parte de la página: si no se puede leer (pide iniciar
+            # sesión), esos fragmentos son lo que se compara. Si ya se comparó, se vuelve a comparar.
+            if cand.add_snippet(r.get("snippet") or "") and url in self.matches and cand.snippet_only:
+                cand.recheck = True
             if len(r.get("content") or "") > len(cand.provided_content):
                 cand.provided_content = r["content"]
 
@@ -914,6 +989,26 @@ class _Analysis:
             logger.warning("escaneo de sitios falló: %r", exc)
 
     # ------------------------------------------------------------- descarga y comparación
+    async def _recheck_snippets(self) -> int:
+        """Vuelve a comparar las páginas que solo se pudieron comparar con los fragmentos del
+        buscador cuando llegaron fragmentos nuevos (más búsquedas dirigidas a ese sitio)."""
+        stale = [c for c in self.candidates.values() if c.recheck and c.url in self.matches]
+        for cand in stale:
+            cand.recheck = False
+            before = len(self.matches[cand.url].covered_words)
+            async with self.compare_sem:
+                match = await asyncio.to_thread(compare, self.doc, cand.url, cand.title or cand.url,
+                                                self._source_text(cand))
+            self.matches[cand.url] = match
+            if len(match.covered_words) > before:
+                share = round(len(match.covered_words) * 100 / max(1, len(self.doc.tokens)), 1)
+                await self._activity(
+                    f"Más coincidencias en {cand.title or cand.url}", stage="match", url=cand.url,
+                    title=cand.title or cand.url, similarity=share,
+                    log=f"Coincidencia de {share}% con: {cand.title or cand.url} (fragmentos del buscador)"[:140],
+                )
+        return len(stale)
+
     def _schedule_index(self, cand: Candidate, text: str | None) -> None:
         """Agrega lo descargado al índice local (en segundo plano) para futuros análisis."""
         if not ENABLE_LOCAL_INDEX or LOCAL_PROVIDER in cand.providers or cand.url.startswith("repositorio:"):
@@ -949,6 +1044,7 @@ class _Analysis:
                                      log=f"Repositorio: {cand.title}"[:120])
             cand.content = text
             cand.fetch_failed = cand.needs_fetch and text is None
+            cand.login_wall = cand.needs_fetch and text == "" and page_block_reason(url) == "login"
             source_text = self._source_text(cand)
             if not source_text:
                 self.matches.pop(url, None)
@@ -985,7 +1081,10 @@ class _Analysis:
 
     def _source_text(self, cand: Candidate) -> str:
         page = cand.content or ""
-        parts = [page] if len(page) >= 400 else [page, cand.provided_content or cand.snippet]
+        # Página que no se pudo leer (pide iniciar sesión, bloqueada, vacía): se compara el texto que
+        # entregó la API o todo lo que mostraron los buscadores de ella.
+        shown = "\n".join(cand.snippets) or cand.snippet
+        parts = [page] if len(page) >= 400 else [page, cand.provided_content or shown]
         if cand.provided_content and cand.provided_content not in parts:
             parts.append(cand.provided_content)
         return "\n".join(p for p in parts if p).strip()
@@ -1079,6 +1178,7 @@ class _Analysis:
         phrase_q: list[str] = []
         repo_q: list[str] = []
         site_q: list[tuple[int, tuple[str, ...], int]] = []
+        user_site_q: list[tuple[int, tuple[str, ...], int]] = []
         failed: list[str] = []
         if pending:
             if len(pending) < len(searchable):
@@ -1097,7 +1197,8 @@ class _Analysis:
             if self.repositories:
                 repo_q = list(dict.fromkeys(q for q in (self._register_query(self._repo_query(i), i)
                                                         for i in _spread_pick(pending, MAX_REPOSITORY_QUERIES, score)) if q))
-            site_q = self._site_jobs(_spread_pick(pending, MAX_SITE_QUERIES, score), group_shift=0)
+            user_site_q = self._user_site_jobs(pending, score)
+            site_q = user_site_q + self._site_jobs(_spread_pick(pending, MAX_SITE_QUERIES, score), group_shift=0)
             failed = await self._search_round(web_q, api_q, 14, 28, "Pasada 1/4", strict_empty=True,
                                               phrase_queries=phrase_q, repo_queries=repo_q, site_jobs=site_q)
         else:
@@ -1107,7 +1208,8 @@ class _Analysis:
         self.passes.append({"pass": 1, "known_sources": len(known), "cited_links": len(cited),
                             "web_queries": len(web_q), "api_queries": len(api_q),
                             "wikipedia_phrases": len(phrase_q), "repository_queries": len(repo_q),
-                            "site_queries": len(site_q), "user_sites": len(self.user_sites), "failed": len(failed)})
+                            "site_queries": len(site_q), "user_sites": len(self.user_sites),
+                            "user_site_queries": len(user_site_q), "failed": len(failed)})
 
         # Pasada 2
         self.current_pass, self.pct = 2, 28
@@ -1134,8 +1236,9 @@ class _Analysis:
 
         # Pasada 3: oraciones aún sin fuente.
         self.current_pass, self.pct = 3, 50
-        web_q, api_q3, phrase_q3, repo_q3, site_q3 = [], [], [], [], []
+        web_q, api_q3, phrase_q3, repo_q3, site_q3, focus_q = [], [], [], [], [], []
         scan_targets: list[tuple[str, str]] = []
+        rechecked = 0
         before = len(self.candidates)
         if self.deadline - time.monotonic() > 30:
             # Escaneo a fondo de los sitios con coincidencias, mientras se hacen las búsquedas.
@@ -1153,14 +1256,18 @@ class _Analysis:
                 phrase_q3 = [q for q in dict.fromkeys(exact) if q not in self.wiki_phrased][: MAX_WIKI_PHRASE_QUERIES // 2]
             if self.repositories:
                 repo_q3 = list(dict.fromkeys(exact))[: max(0, MAX_REPOSITORY_QUERIES // 2)]
-            # Otro grupo de sitios que el de la pasada 1 para las oraciones de cada tramo.
-            site_q3 = self._site_jobs(_spread_pick(uncovered, MAX_SITE_QUERIES // 2, score), group_shift=1)
+            # Primero, más búsquedas en los sitios donde el texto apareció en una página que solo se
+            # pudo comparar con los fragmentos del buscador; luego otro grupo de sitios que el de la pasada 1.
+            focus_q = self._focus_jobs(uncovered, score)
+            site_q3 = focus_q + self._site_jobs(
+                _spread_pick(uncovered, max(0, MAX_SITE_QUERIES // 2 - len(focus_q)), score), group_shift=1)
             if web_q or api_q3 or phrase_q3 or repo_q3 or site_q3:
                 await self._activity("Pasada 3/4: búsqueda dirigida de frases exactas...", stage="pass",
                                      log=f"Pasada 3: {len(uncovered)} oraciones aún sin fuente")
                 await self._search_round(web_q, api_q3, 50, 58, "Pasada 3/4", strict_empty=False,
                                          phrase_queries=phrase_q3, repo_queries=repo_q3, site_jobs=site_q3)
             await self._finish_scan(auto_scan)
+            rechecked = await self._recheck_snippets()
             # Hasta la mitad de MAX_SOURCES_TO_CHECK descargas nuevas (frases exactas, sitios escaneados).
             new_sources = self._to_fetch(max(1, MAX_SOURCES_TO_CHECK // 2))
             if new_sources:
@@ -1170,7 +1277,8 @@ class _Analysis:
                                  log="Pasada 3 omitida por tiempo")
         self.passes.append({"pass": 3, "web_queries": len(web_q), "api_queries": len(api_q3),
                             "wikipedia_phrases": len(phrase_q3), "repository_queries": len(repo_q3),
-                            "site_queries": len(site_q3), "scanned_sites": len(scan_targets),
+                            "site_queries": len(site_q3), "focus_queries": len(focus_q),
+                            "rechecked_sources": rechecked, "scanned_sites": len(scan_targets),
                             "new_sources": len(self.candidates) - before})
 
         # Pasada 4: verificación.
@@ -1180,6 +1288,7 @@ class _Analysis:
         if retry and self.deadline - time.monotonic() > 20:
             await asyncio.sleep(1.0)
             await self._fetch_and_compare(retry, 64, 68, "Pasada 4/4")
+        await self._recheck_snippets()
         self.passes.append({"pass": 4, "refetched": len(retry), "remembered_sources": self.local["remembered"],
                             "local_index_sources": self.local["candidates"], "repository_docs": self.local["repository"]})
         self.pct = 70
@@ -1254,6 +1363,8 @@ class _Analysis:
                 "source_type": stype,
                 "providers": sorted(cand.providers) if cand else [],
                 "verified_full_text": bool(cand and (len(cand.content or "") >= 400 or len(cand.provided_content) >= 400)),
+                # El sitio pide iniciar sesión: se comparó lo que mostraron los buscadores de la página.
+                "login_required": bool(cand and cand.login_wall),
             })
 
         para_all -= exact_all
@@ -1274,7 +1385,10 @@ class _Analysis:
                                "pages_checked": sum(1 for c in pages if c.url in self.matches),
                                "pages_matched": sum(1 for c in pages
                                                     if c.url in self.matches and self.matches[c.url].covered_words)})
+        login_sites = sorted({urlsplit(url).netloc.lower() for url in self.matches
+                              if (c := self.candidates.get(url)) is not None and c.login_wall})
         web_scan = {
+            "login_sites": login_sites[:10],
             "cited_links": len(self.cited_links),
             "cited_checked": sum(1 for c in cited if c.url in self.matches),
             "cited_matched": sum(1 for c in cited if c.url in self.matches and self.matches[c.url].covered_words),

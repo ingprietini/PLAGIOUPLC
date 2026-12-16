@@ -26,6 +26,10 @@ buscadores (meta description, datos estructurados JSON-LD de productos, noticias
 si la página llega casi vacía porque se arma con JavaScript, el estado inicial que trae
 embebido (__NEXT_DATA__, __PRELOADED_STATE__...). Con PAGE_READER_URL, las páginas que siguen
 vacías o que rechazan la descarga directa se leen con un navegador remoto.
+
+Páginas que piden iniciar sesión (Mercado Libre redirige a los programas a
+/gz/account-verification): no se comparan ni se intenta saltar ese control. Se registran
+(page_block_reason) y el análisis compara lo que los buscadores muestran de ellas.
 """
 
 import asyncio
@@ -84,7 +88,31 @@ _LANDING_PAGE_CHARS = 6000
 # Temu, muchas tiendas y foros): se lee el estado que trae embebido y, si hay lector, se renderiza.
 _SPA_PAGE_CHARS = 1500
 _EMPTY_PAGE_CHARS = 400
-_BLOCKED_STATUSES = (401, 403)  # el sitio rechaza la descarga directa (antibots, Cloudflare)
+_BLOCKED_STATUSES = (403,)  # el sitio rechaza la descarga directa (antibots, Cloudflare)
+# Pantallas de inicio de sesión o de verificación de cuenta a las que un sitio redirige en vez de
+# mostrar la página. No son la fuente: no se comparan ni se intenta saltarlas con el lector.
+_LOGIN_PATH_RE = re.compile(
+    r"/(?:gz/account-verification|account-verification|authwall|login|log-in|signin|sign-in|sign_in|"
+    r"iniciar-sesion|ingresar|lgz/login|accounts/login|captcha|checkpoint)(?:/|$)",
+    re.IGNORECASE,
+)
+_LOGIN_TEXT_RE = re.compile(
+    r"para continuar,? ingresa|inicia sesi[oó]n para (?:continuar|ver)|ingresa a tu cuenta para|"
+    r"debes iniciar sesi[oó]n|sign in to (?:continue|view)|log in to (?:continue|view)|"
+    r"please (?:log|sign) in to",
+    re.IGNORECASE,
+)
+_LOGIN_TEXT_MAX = 1500  # una pantalla de acceso tiene poco texto
+# Lo que se guarda en la caché en lugar del texto de una página que pide iniciar sesión.
+LOGIN_WALL_MARK = "[[antiplagio: la pagina pide iniciar sesion]]"
+_BLOCKED_PAGES: dict[str, str] = {}  # url -> motivo ("login"), en memoria
+_MAX_BLOCKED_PAGES = 5000
+# Anuncios que los buscadores mezclan con los resultados (bing.com/aclick...): no son páginas.
+_AD_URL_RE = re.compile(
+    r"^https?://(?:[\w-]+\.)*(?:bing\.com/(?:aclick|aclk)\b|google\.[a-z.]+/aclk\b|googleadservices\.com/|"
+    r"doubleclick\.net/|duckduckgo\.com/y\.js\b|r\.search\.yahoo\.com/cbclk)",
+    re.IGNORECASE,
+)
 
 _SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
 _TYPE_ATTR_RE = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
@@ -273,6 +301,46 @@ def usable_url(url: str) -> bool:
     return (url or "").strip().lower().startswith(("http://", "https://"))
 
 
+def is_ad_url(url: str) -> bool:
+    """Enlace de un anuncio del buscador (no es una página con contenido)."""
+    return bool(_AD_URL_RE.match((url or "").strip()))
+
+
+def login_wall(url: str, final_url: str, visible_text: str) -> bool:
+    """¿El sitio respondió con una pantalla de inicio de sesión o de verificación de cuenta?
+
+    Señales: una redirección a una dirección de acceso (/login, /gz/account-verification...)
+    que no es la pedida, o una página corta cuyo texto pide iniciar sesión para continuar.
+    """
+    try:
+        asked = urlsplit(url).path
+        got = urlsplit(final_url or url).path
+    except ValueError:
+        return False
+    if _LOGIN_PATH_RE.search(got) and not _LOGIN_PATH_RE.search(asked):
+        return True
+    return looks_like_login_wall(visible_text)
+
+
+def looks_like_login_wall(text: str) -> bool:
+    return bool(text) and len(text) <= _LOGIN_TEXT_MAX and bool(_LOGIN_TEXT_RE.search(text))
+
+
+def page_block_reason(url: str) -> str:
+    """Por qué no se pudo leer la página ("login": pide iniciar sesión), o ""."""
+    return _BLOCKED_PAGES.get(url, "")
+
+
+def _page_result(url: str, text: str | None) -> str | None:
+    """Texto que recibe el análisis: una pantalla de inicio de sesión no es la página ("")."""
+    if text is not None and (text == LOGIN_WALL_MARK or looks_like_login_wall(text)):
+        if len(_BLOCKED_PAGES) >= _MAX_BLOCKED_PAGES:
+            _BLOCKED_PAGES.clear()
+        _BLOCKED_PAGES[url] = "login"
+        return ""
+    return text
+
+
 async def search_web_engine(query: str, engine: str, num_results: int, region: str) -> list[dict] | None:
     """Un buscador concreto vía ddgs. Las respuestas vacías no se guardan: en servidores
     compartidos un "sin resultados" suele ser un bloqueo encubierto."""
@@ -289,13 +357,14 @@ async def search_web_engine(query: str, engine: str, num_results: int, region: s
         results = [
             {"url": r.get("href", ""), "title": r.get("title", ""), "snippet": r.get("body", ""), "provider": f"web:{engine}"}
             for r in raw if usable_url(r.get("href", ""))
-        ][:num_results]
+        ]
         if raw and not results:
             # Brave entrega enlaces cifrados (/go/v1/...) que solo su propia página sabe abrir:
             # cuenta como fallo, así el motor se pausa y la consulta pasa al siguiente.
             logger.info("web search (%s): ningún resultado trae una URL utilizable", engine)
             return None
-        return results
+        # Los anuncios (bing.com/aclick...) se descartan; una respuesta con solo anuncios es "sin resultados".
+        return [r for r in results if not is_ad_url(r["url"])][:num_results]
 
     async def fetch():
         # ddgs es bloqueante: corre en el grupo de hilos de red, no en el de la base de datos.
@@ -859,6 +928,8 @@ async def _fetch_uncached(url: str, follow_pdf: bool, use_reader: bool = True) -
         return None
     state, status, content_type, body, encoding, final_url = fetched
     if state == "gone":
+        if status == 401:
+            return LOGIN_WALL_MARK  # pide credenciales: no se intenta leerla de otra forma
         if status in _BLOCKED_STATUSES and PAGE_READER_URL and use_reader:
             # El sitio rechaza la descarga directa (antibots): se intenta con un navegador.
             return await read_with_browser(url)
@@ -874,6 +945,11 @@ async def _fetch_uncached(url: str, follow_pdf: bool, use_reader: bool = True) -
         if "text/plain" in content_type:
             return decoded[:MAX_PAGE_CHARS]
         visible, declared = await asyncio.to_thread(extract_page_text, decoded)
+        if login_wall(url, final_url, visible):
+            # El sitio pide iniciar sesión (o verificar la cuenta) a los programas: no se intenta
+            # saltar ese control; el análisis compara lo que los buscadores muestran de la página.
+            logger.info("%s pide iniciar sesión (%s): se usan los fragmentos de los buscadores", url, final_url)
+            return LOGIN_WALL_MARK
         text = "\n".join(t for t in (visible, declared) if t)[:MAX_PAGE_CHARS]
         if follow_pdf and len(visible) < _LANDING_PAGE_CHARS:
             # Ficha de tesis o artículo: el texto completo está en el PDF enlazado.
@@ -906,7 +982,9 @@ async def fetch_page_text(url: str) -> str | None:
     # Con lector configurado, una página guardada vacía (bloqueada o armada con JavaScript) se
     # vuelve a intentar: así activar el lector sirve también para las fuentes ya vistas.
     if cached is not None and (cached.strip() or not PAGE_READER_URL):
-        return sanitize_text(cached)  # la caché puede tener textos guardados antes de limpiarlos
+        # La caché puede tener textos guardados antes de limpiarlos, o la pantalla de acceso que
+        # guardaron versiones anteriores en vez de la página.
+        return _page_result(url, sanitize_text(cached))
 
     if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
         return ""
@@ -918,4 +996,4 @@ async def fetch_page_text(url: str) -> str | None:
             await cache.aput_page(url, text)
         return text
 
-    return await traffic.single_flight(f"page|{url}", leader)
+    return _page_result(url, await traffic.single_flight(f"page|{url}", leader))
