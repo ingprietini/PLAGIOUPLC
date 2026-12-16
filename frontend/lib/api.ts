@@ -38,10 +38,12 @@ async function apiFetch<T>(url: string, options?: ApiFetchOptions): Promise<T> {
   return res.json()
 }
 
-export async function submitAnalysis(text: string, title?: string): Promise<AnalysisResponse> {
+/** scanSites: sitios (dominios o URLs) que se escanean además de la búsqueda, separados por comas o líneas. */
+export async function submitAnalysis(text: string, title?: string, scanSites?: string): Promise<AnalysisResponse> {
   const formData = new FormData()
   formData.append("text", text)
   if (title) formData.append("title", title)
+  if (scanSites?.trim()) formData.append("scan_sites", scanSites.trim())
 
   return apiFetch(`${API_BASE}/api/analyze`, {
     method: "POST",
@@ -49,9 +51,10 @@ export async function submitAnalysis(text: string, title?: string): Promise<Anal
   })
 }
 
-export async function uploadFile(file: File): Promise<AnalysisResponse & { filename: string }> {
+export async function uploadFile(file: File, scanSites?: string): Promise<AnalysisResponse & { filename: string }> {
   const formData = new FormData()
   formData.append("file", file)
+  if (scanSites?.trim()) formData.append("scan_sites", scanSites.trim())
 
   return apiFetch(`${API_BASE}/api/upload`, {
     method: "POST",

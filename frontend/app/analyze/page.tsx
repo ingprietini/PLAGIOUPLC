@@ -129,10 +129,10 @@ export default function AnalyzePage() {
     [cleanup, finish, startPolling]
   )
 
-  const handleAnalyze = useCallback(async (text: string, title?: string) => {
+  const handleAnalyze = useCallback(async (text: string, title?: string, scanSites?: string) => {
     setError(null)
     try {
-      const response = await submitAnalysis(text, title)
+      const response = await submitAnalysis(text, title, scanSites)
       await startAnalysis(response.id)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al iniciar el análisis")

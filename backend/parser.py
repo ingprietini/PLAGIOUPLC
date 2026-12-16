@@ -49,19 +49,49 @@ def _extract_pdf(content: bytes) -> str:
     return "\n\n".join(text_parts)
 
 
+def _table_rows(table) -> list[str]:
+    """Filas de una tabla como "celda | celda". Una celda combinada aparece repetida en cada
+    columna que abarca: se escribe una sola vez (si no, su texto parecería repetido)."""
+    rows: list[str] = []
+    for row in table.rows:
+        cells: list[str] = []
+        for cell in row.cells:
+            text = " ".join(cell.text.split())
+            if text and (not cells or cells[-1] != text):
+                cells.append(text)
+        if cells:
+            rows.append(" | ".join(cells))
+    return rows
+
+
 def _extract_docx(content: bytes) -> str:
+    """Párrafos y tablas en el orden del documento, separados por una línea en blanco.
+
+    Antes las tablas iban todas al final y los párrafos se separaban con un solo salto de
+    línea: los títulos se unían a la oración siguiente y el texto de las tablas quedaba lejos
+    de su contexto.
+    """
     from docx import Document
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
     doc = Document(io.BytesIO(content))
-    text_parts = [p.text for p in doc.paragraphs if p.text.strip()]
-
-    for table in doc.tables:
-        for row in table.rows:
-            cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-            if cells:
-                text_parts.append(" | ".join(cells))
-
-    return "\n".join(text_parts)
+    parts: list[str] = []
+    for child in doc.element.body.iterchildren():
+        if child.tag == qn("w:p"):
+            text = Paragraph(child, doc).text.strip()
+            if text:
+                parts.append(text)
+        elif child.tag == qn("w:tbl"):
+            parts.extend(_table_rows(Table(child, doc)))
+        elif child.tag == qn("w:sdt"):
+            # Controles de contenido (portadas, cuadros): sus párrafos van dentro.
+            for p in child.iter(qn("w:p")):
+                text = Paragraph(p, doc).text.strip()
+                if text:
+                    parts.append(text)
+    return "\n\n".join(parts)
 
 
 def _extract_odt(content: bytes) -> str:
@@ -80,13 +110,17 @@ def _extract_odt(content: bytes) -> str:
             "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
         }
 
+        # Títulos (text:h) y párrafos (text:p) en el orden del documento.
+        blocks = {"{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p",
+                  "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}h"}
         text_parts = []
-        for p in root.iter("{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p"):
-            text = "".join(p.itertext()).strip()
-            if text:
-                text_parts.append(text)
+        for el in root.iter():
+            if el.tag in blocks:
+                text = "".join(el.itertext()).strip()
+                if text:
+                    text_parts.append(text)
 
-        return "\n".join(text_parts)
+        return "\n\n".join(text_parts)
 
 
 def get_word_count(text: str) -> int:

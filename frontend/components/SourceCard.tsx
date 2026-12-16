@@ -18,6 +18,18 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
   gobierno: "Gobierno u organismo público",
 }
 
+/** Fragmento con el tramo copiado resaltado (si el análisis guardó su posición). */
+function Highlighted({ text, mark }: { text: string; mark?: [number, number] }) {
+  if (!mark || mark[0] < 0 || mark[1] <= mark[0] || mark[1] > text.length) return <>{text}</>
+  return (
+    <>
+      {text.slice(0, mark[0])}
+      <mark className="rounded bg-amber-200/80 px-0.5 text-gray-900">{text.slice(mark[0], mark[1])}</mark>
+      {text.slice(mark[1])}
+    </>
+  )
+}
+
 export const SourceCard = memo(function SourceCard({
   source,
   index,
@@ -35,10 +47,15 @@ export const SourceCard = memo(function SourceCard({
             matched_phrase: segment.matched_phrase,
             source_excerpt: segment.source_excerpt,
             text_excerpt: segment.text_excerpt,
+            text_mark: segment.text_mark,
+            source_mark: segment.source_mark,
           }
     )
     .filter((segment) => segment.source_excerpt && (segment.matched_phrase || segment.text_excerpt))
     .slice(0, 4)
+  const providers = source.providers ?? []
+  const cited = providers.includes("citado")
+  const scanned = providers.includes("escaneo")
 
   return (
     <Card className="transition-shadow hover:shadow-md">
@@ -55,6 +72,22 @@ export const SourceCard = memo(function SourceCard({
               {source.source_type && (
                 <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-600">
                   {SOURCE_TYPE_LABEL[source.source_type] ?? source.source_type}
+                </span>
+              )}
+              {cited && (
+                <span
+                  className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700"
+                  title="Tu documento cita este enlace. Copiar su texto sin comillas cuenta igual como coincidencia."
+                >
+                  Citada en tu documento
+                </span>
+              )}
+              {scanned && !cited && (
+                <span
+                  className="shrink-0 rounded bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700"
+                  title="Página hallada al escanear el sitio (buscador interno, mapa del sitio o enlaces), sin buscadores."
+                >
+                  Hallada al escanear el sitio
                 </span>
               )}
             </div>
@@ -93,11 +126,13 @@ export const SourceCard = memo(function SourceCard({
                     </p>
                     {segment.text_excerpt && (
                       <p className="text-xs text-gray-700">
-                        <span className="font-medium">Tu texto:</span> "{segment.text_excerpt}"
+                        <span className="font-medium">Tu texto:</span> "
+                        <Highlighted text={segment.text_excerpt} mark={segment.text_mark} />"
                       </p>
                     )}
                     <p className="mt-1 text-[11px] text-gray-500">
-                      <span className="font-medium">Fuente:</span> "{segment.source_excerpt}"
+                      <span className="font-medium">Fuente:</span> "
+                      <Highlighted text={segment.source_excerpt ?? ""} mark={segment.source_mark} />"
                     </p>
                   </div>
                 ))}

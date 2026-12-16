@@ -125,6 +125,26 @@ export function AnalysisProgress({ live, connection }: AnalysisProgressProps) {
         </div>
       )}
 
+      {activity?.stage === "scan" && (
+        <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/60 p-3">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-900">Investigando ahora</p>
+          <p className="mt-1 text-xs text-blue-900">
+            {activity.sites ? (
+              <>
+                Escaneando a fondo <b title={activity.sites}>{shortSites(activity.sites)}</b> (buscador interno, mapa
+                del sitio y enlaces) para encontrar páginas parecidas a tu texto sin depender de los buscadores
+                {typeof activity.total === "number" ? `: ${activity.total} páginas relacionadas` : "..."}
+              </>
+            ) : (
+              <>
+                Revisando directamente los enlaces que cita tu documento
+                {activity.total ? ` (${activity.total})` : ""}
+              </>
+            )}
+          </p>
+        </div>
+      )}
+
       {/* Qué se está investigando ahora */}
       {activity && (activity.stage === "search" || activity.stage === "fetch" || activity.stage === "match" || activity.stage === "repository") && (
         <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/60 p-3">

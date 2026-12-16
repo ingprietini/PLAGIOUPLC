@@ -118,6 +118,19 @@ MAX_SITE_SOURCES = _int("MAX_SITE_SOURCES", 20)
 PAGE_READER_URL = os.getenv("PAGE_READER_URL", "").strip()
 PAGE_READER_KEY = os.getenv("PAGE_READER_KEY", "")
 
+# --- Escaneo de sitios web (sin buscadores) ---
+# Enlaces y DOI citados en el propio documento: se descargan y comparan siempre (copiar de una
+# fuente citada sin comillas también es copia). 0 = desactivado.
+MAX_CITED_LINKS = _int("MAX_CITED_LINKS", 25)
+# Sitios donde ya hubo coincidencias (o que aparecen muchas veces en los resultados): se escanean
+# a fondo con su buscador interno (WordPress, Blogger), su mapa del sitio y sus enlaces internos,
+# buscando otras páginas sobre los mismos temas del documento. 0 = desactivado.
+MAX_SCAN_SITES = _int("MAX_SCAN_SITES", 4)
+MAX_SCAN_PAGES_PER_SITE = _int("MAX_SCAN_PAGES_PER_SITE", 10)
+# Sitios que el usuario pide escanear al enviar el documento (campo opcional del formulario).
+MAX_USER_SCAN_SITES = _int("MAX_USER_SCAN_SITES", 5)
+MAX_USER_SCAN_PAGES = _int("MAX_USER_SCAN_PAGES", 15)
+
 # --- Uso masivo ---
 # Índice local: huellas de todas las páginas que la plataforma ya descargó. Se consulta antes
 # que internet, así que cuanto más se usa la plataforma, menos búsquedas externas necesita.
@@ -160,6 +173,9 @@ MAX_PDF_PAGES = _int("MAX_PDF_PAGES", 80)
 SHINGLE_SIZE = _int("SHINGLE_SIZE", 5)          # palabras por huella
 MIN_MATCH_WORDS = _int("MIN_MATCH_WORDS", 8)     # longitud mínima de un tramo copiado
 MATCH_GAP_WORDS = _int("MATCH_GAP_WORDS", 3)     # palabras cambiadas toleradas dentro de un tramo
+# Palabras con contenido distintas que debe tener un tramo copiado: frases hechas como "de la base
+# de datos" o "por otro lado, es importante" coinciden con miles de textos sin ser copia.
+MIN_MATCH_CONTENT_WORDS = _int("MIN_MATCH_CONTENT_WORDS", 4)
 PARAPHRASE_THRESHOLD = _float("PARAPHRASE_THRESHOLD", 0.72)
 # Una fuente "supera el umbral" si cubre al menos este % del documento.
 SOURCE_FLAG_COVERAGE = _float("SOURCE_FLAG_COVERAGE", 1.0)

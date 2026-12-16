@@ -14,8 +14,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from docx import Document
 
+from urllib.parse import urlsplit, urlunsplit
+
 from config import (
-    CACHE_CLEANUP_HOURS, CACHE_TTL_DAYS, ENABLE_REPOSITORY, MAX_UPLOAD_SIZE, MAX_WORD_LIMIT, REPOSITORY_MAX_DOCS,
+    CACHE_CLEANUP_HOURS, CACHE_TTL_DAYS, ENABLE_REPOSITORY, MAX_UPLOAD_SIZE, MAX_USER_SCAN_SITES, MAX_WORD_LIMIT,
+    REPOSITORY_MAX_DOCS,
 )
 import analysis_runner
 from models.database import init_db, dispose_engine, engine, get_db, Analysis, SessionLocal, Source, Suggestion
@@ -69,9 +72,37 @@ def _search_warning(stats: dict) -> str | None:
             "la similitud puede estar muy por debajo de la real.")
 
 
+_TYPE_NAMES = {"web": "páginas web", "academico": "publicaciones académicas", "wikipedia": "Wikipedia",
+               "repositorio": "documentos previos", "tienda": "tiendas en línea", "tareas": "sitios de tareas",
+               "foro": "foros, blogs y redes", "educativo": "sitios educativos", "noticias": "noticias",
+               "gobierno": "sitios de gobierno"}
+
+
+_SCAN_REASONS = {"usuario": "indicado por el usuario", "coincidencias": "tenía coincidencias",
+                 "frecuente": "aparece a menudo en los resultados"}
+
+
 def _reliability_line(stats: dict) -> list[str]:
     reliability = stats.get("reliability")
-    return [f"Confiabilidad de la búsqueda: {reliability}"] if reliability else []
+    lines = [f"Confiabilidad de la búsqueda: {reliability}"] if reliability else []
+    by_type = stats.get("checked_by_type") or {}
+    if by_type:
+        lines.append("Fuentes comparadas por tipo: " + ", ".join(
+            f"{n} {_TYPE_NAMES.get(t, t)}" for t, n in by_type.items()))
+    scan = stats.get("web_scan") or {}
+    if scan.get("cited_links"):
+        lines.append(f"Enlaces citados en el documento: {scan['cited_links']} "
+                     f"({scan.get('cited_checked', 0)} comparados, {scan.get('cited_matched', 0)} con coincidencias)")
+    for site in scan.get("sites") or []:
+        origin = _SCAN_REASONS.get(site.get("reason") or ("usuario" if site.get("by_user") else "coincidencias"),
+                                   "escaneo automático")
+        if site.get("pages_found"):
+            result = (f"{site.get('pages_checked', 0)} páginas relacionadas comparadas, "
+                      f"{site.get('pages_matched', 0)} con coincidencias")
+        else:
+            result = site.get("note") or "sin páginas relacionadas"
+        lines.append(f"Sitio escaneado ({origin}): {site.get('site')}: {result}")
+    return lines
 
 
 def _segment_excerpt(segment) -> str:
@@ -376,23 +407,57 @@ async def root():
 
 
 ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx", ".doc", ".odt"}
+_HOST_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
+
+
+def _parse_scan_sites(raw: str | None) -> list[str]:
+    """Sitios que el usuario pide escanear: dominios o URLs separados por comas, espacios o saltos
+    de línea. Solo nombres de dominio públicos (no direcciones IP ni nombres internos)."""
+    sites: list[str] = []
+    for item in re.split(r"[\s,;]+", (raw or "").strip()):
+        item = item.strip().strip("/")
+        if not item:
+            continue
+        invalid = HTTPException(status_code=400, detail=f"No es un sitio web válido para escanear: {item[:80]}")
+        try:
+            parts = urlsplit(item if re.match(r"^https?://", item, re.IGNORECASE) else f"https://{item}")
+            host = (parts.hostname or "").lower().encode("idna").decode("ascii")
+            port_ok = parts.port in (None, 80, 443)
+        except (ValueError, UnicodeError):
+            raise invalid from None
+        if parts.scheme.lower() not in ("http", "https") or not _HOST_RE.match(host) or not port_ok:
+            raise invalid
+        site = urlunsplit((parts.scheme.lower(), host, parts.path.rstrip("/"), parts.query, ""))
+        if site not in sites:
+            sites.append(site)
+    if len(sites) > MAX_USER_SCAN_SITES:
+        raise HTTPException(status_code=400, detail=f"Puedes indicar hasta {MAX_USER_SCAN_SITES} sitios para escanear")
+    return sites
+
+
+def _initial_stats(scan_sites: list[str]) -> dict | None:
+    """Opciones del análisis que necesita el proceso en segundo plano (se reemplazan al terminar)."""
+    return {"scan_sites": scan_sites} if scan_sites else None
 
 
 # Los endpoints que usan la base de datos son funciones normales (def): FastAPI los ejecuta
 # en su grupo de hilos y no bloquean el bucle de eventos que atiende a los demás usuarios.
 @app.post("/api/analyze")
-def create_analysis(text: str = Form(...), title: str = Form(None), db: Session = Depends(get_db)):
+def create_analysis(text: str = Form(...), title: str = Form(None), scan_sites: str = Form(None),
+                    db: Session = Depends(get_db)):
     word_count = len(text.split())
     if word_count > MAX_WORD_LIMIT:
         raise HTTPException(status_code=400, detail=f"El texto excede el límite de {MAX_WORD_LIMIT} palabras")
     if word_count < 50:
         raise HTTPException(status_code=400, detail="El texto debe tener al menos 50 palabras")
+    sites = _parse_scan_sites(scan_sites)
 
     analysis = Analysis(
         title=title or f"Análisis {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         original_text=text,
         word_count=word_count,
         status="pending",
+        stats=_initial_stats(sites),
     )
     db.add(analysis)
     db.commit()
@@ -400,16 +465,17 @@ def create_analysis(text: str = Form(...), title: str = Form(None), db: Session 
     return {"status": "ok", "id": analysis.id, "word_count": word_count}
 
 
-def _insert_analysis(title: str, text: str, word_count: int) -> str:
+def _insert_analysis(title: str, text: str, word_count: int, stats: dict | None = None) -> str:
     with SessionLocal() as db:
-        analysis = Analysis(title=title, original_text=text, word_count=word_count, status="pending")
+        analysis = Analysis(title=title, original_text=text, word_count=word_count, status="pending", stats=stats)
         db.add(analysis)
         db.commit()
         return analysis.id
 
 
 @app.post("/api/upload")
-async def upload_analysis(file: UploadFile = File(...)):
+async def upload_analysis(file: UploadFile = File(...), scan_sites: str = Form(None)):
+    sites = _parse_scan_sites(scan_sites)
     ext = "." + file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
@@ -436,7 +502,7 @@ async def upload_analysis(file: UploadFile = File(...)):
         word_count = MAX_WORD_LIMIT
 
     title = file.filename.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").title()
-    analysis_id = await traffic.run_in("db", _insert_analysis, title, text, word_count)
+    analysis_id = await traffic.run_in("db", _insert_analysis, title, text, word_count, _initial_stats(sites))
 
     return {"status": "ok", "id": analysis_id, "word_count": word_count, "filename": file.filename}
 

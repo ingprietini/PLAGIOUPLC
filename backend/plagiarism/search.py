@@ -56,7 +56,7 @@ from config import (
     SEARXNG_URL,
     SERPER_API_KEY,
 )
-from plagiarism import cache, traffic
+from plagiarism import cache, netguard, traffic
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,9 @@ async def get_client() -> httpx.AsyncClient:
                 "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5",
                 "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
             },
+            # Enlaces del documento y sitios a escanear vienen de afuera: solo direcciones públicas,
+            # también en cada redirección.
+            event_hooks={"request": [netguard.guard_request]},
         )
     return _shared_client
 
@@ -786,6 +789,9 @@ async def _download(url: str):
                     break
                 chunks.append(chunk)
             return "ok", status, content_type, b"".join(chunks), response.encoding or "utf-8", final_url
+    except netguard.BlockedAddress as exc:
+        logger.info("descarga rechazada (%s): %s", url, exc)
+        return "gone", 0, "", b"", "", url
     except Exception as exc:
         logger.debug("fetch failed %s: %s", url, exc)
         return None

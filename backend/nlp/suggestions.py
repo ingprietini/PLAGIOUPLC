@@ -111,24 +111,19 @@ def get_improvement_suggestions(text: str) -> list:
             "improved_example": None,
         })
 
+    # Párrafos: separados por una línea en blanco o, si el texto no tiene ninguna (texto pegado
+    # desde Word, documentos antiguos), por cada salto de línea. Dividir primero en oraciones
+    # consumía los saltos de línea y todo el documento parecía un solo párrafo.
+    normalized = text.replace("\r\n", "\n")
+    blocks = re.split(r"\n[ \t]*\n+", normalized) if re.search(r"\n[ \t]*\n", normalized) else normalized.split("\n")
     long_paragraphs = []
-    current_para = []
-    para_start = 0
-    for i, sentence in enumerate(sentences):
-        current_para.append(sentence)
-        if sentence.endswith(('\n\n', '\r\n\r\n')) or i == len(sentences) - 1:
-            para_text = ' '.join(current_para)
-            para_words = len(para_text.split())
-            if para_words > 150:
-                long_paragraphs.append({
-                    "start": para_start,
-                    "word_count": para_words,
-                    "text": para_text,
-                })
-            current_para = []
-            para_start = i + 1
+    for para_text in blocks:
+        para_text = " ".join(para_text.split())
+        para_words = len(para_text.split())
+        if para_words > 150:
+            long_paragraphs.append({"word_count": para_words, "text": para_text})
 
-    for lp in long_paragraphs:
+    for lp in long_paragraphs[:3]:
         paras = lp["text"].split(". ")
         mid = len(paras) // 2
         example = ". ".join(paras[:mid]) + ".\n\n" + ". ".join(paras[mid:]) + "."

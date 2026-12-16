@@ -74,6 +74,29 @@ export interface AnalysisStats {
   }
   bibliography_excluded?: boolean
   search_passes?: Array<Record<string, number>>
+  /** fuentes comparadas por tipo (web, academico, tienda...) */
+  checked_by_type?: Record<string, number>
+  /** escaneo sin buscadores: enlaces citados en el documento y sitios escaneados a fondo */
+  web_scan?: WebScanStats
+  /** sitios que el usuario pidió escanear */
+  scan_sites?: string[]
+}
+
+export interface WebScanStats {
+  cited_links: number
+  cited_checked: number
+  cited_matched: number
+  sites: Array<{
+    site: string
+    by_user: boolean
+    /** por qué se escaneó: lo indicó el usuario, tenía coincidencias o aparece a menudo en los resultados */
+    reason?: "usuario" | "coincidencias" | "frecuente"
+    methods: string[]
+    pages_found: number
+    pages_checked: number
+    pages_matched: number
+    note?: string
+  }>
 }
 
 export interface SourceResult {
@@ -88,6 +111,9 @@ export interface SourceResult {
     matched_phrase?: string
     source_excerpt?: string
     text_excerpt?: string
+    /** [inicio, fin) del tramo copiado dentro de text_excerpt / source_excerpt, para resaltarlo */
+    text_mark?: [number, number]
+    source_mark?: [number, number]
     text_pos_start?: number
     text_pos_end?: number
     source_pos_start?: number

@@ -1,22 +1,30 @@
 """Análisis de plagio en varias pasadas y con varios proveedores.
 
 Pasada 1 - Fuentes conocidas y búsqueda amplia.
-           a) Sin salir a internet: fuentes recordadas de revisiones anteriores del
-              mismo texto e índice local (páginas, PDFs y resúmenes que la plataforma ya
-              descargó para otros análisis, y documentos previos si ENABLE_REPOSITORY).
+           a) Sin buscar: fuentes recordadas de revisiones anteriores del mismo texto,
+              índice local (páginas, PDFs y resúmenes que la plataforma ya descargó para
+              otros análisis, y documentos previos si ENABLE_REPOSITORY) y los enlaces y DOI
+              que cita el propio documento (MAX_CITED_LINKS).
            b) Solo las oraciones que siguen sin fuente se buscan fuera: una API con
               clave (Serper, Brave, Google CSE o SearXNG) o, si no hay, varios
               buscadores web; frases exactas en Wikipedia; palabras clave en OpenAlex,
               Crossref, Wikipedia y repositorios de tesis de Perú y Latinoamérica
               (ALICIA, LA Referencia); y búsqueda dirigida (site:) en tiendas en línea,
               sitios de tareas, foros y blogs (SITE_SEARCH_DOMAINS), que casi nunca salen
-              entre los primeros resultados de una búsqueda general.
+              entre los primeros resultados de una búsqueda general. A la vez se escanean
+              los sitios que indicó el usuario (plagiarism.site_scan).
 Pasada 2 - Reintento: las consultas web que fallaron se repiten si queda algún
            buscador activo.
 Pasada 3 - Búsqueda dirigida: las oraciones que aún no tienen fuente se buscan como
            frase exacta en la web, en Wikipedia y en los repositorios, por palabras
            clave en las bases académicas y en otros grupos de tiendas, tareas y foros.
+           Además se escanean a fondo los sitios donde ya hubo coincidencias (su buscador
+           interno, su mapa del sitio y sus enlaces), sin usar buscadores.
 Pasada 4 - Verificación: reintento de descargas fallidas.
+
+Qué se descarga primero: los enlaces citados, luego las páginas cuyo fragmento del buscador
+ya contiene frases del documento, las que aparecen en varias búsquedas y, después, los
+primeros resultados de cada consulta por turnos (no en orden alfabético).
 
 Uso masivo: cada petición pasa por plagiarism.traffic (ritmo y simultaneidad por
 proveedor compartidos por todos los análisis, pausa global de los proveedores que
@@ -57,14 +65,19 @@ from config import (
     GOOGLE_CSE_ID,
     LOCAL_INDEX_MAX_CANDIDATES,
     MAX_API_QUERIES,
+    MAX_CITED_LINKS,
     MAX_QUERIES_PASS1,
     MAX_QUERIES_PASS3,
     MAX_REPOSITORY_FULLTEXT,
     MAX_REPOSITORY_QUERIES,
     MAX_RESULTS_PER_QUERY,
+    MAX_SCAN_PAGES_PER_SITE,
+    MAX_SCAN_SITES,
     MAX_SITE_QUERIES,
     MAX_SITE_SOURCES,
     MAX_SOURCES_TO_CHECK,
+    MAX_USER_SCAN_PAGES,
+    MAX_USER_SCAN_SITES,
     MAX_WIKI_PHRASE_QUERIES,
     PROVIDER_MAX_WAIT,
     SEARCH_CALL_TIMEOUT,
@@ -72,11 +85,12 @@ from config import (
     SEARCH_ROUND_TIMEOUT,
     SEARXNG_URL,
     SERPER_API_KEY,
+    SHINGLE_SIZE,
     SITE_SEARCH_DOMAINS,
     SITES_PER_QUERY,
     SOURCE_FLAG_COVERAGE,
 )
-from plagiarism import cache, sites, source_index, traffic
+from plagiarism import cache, netguard, site_scan, sites, source_index, traffic
 from plagiarism.alignment import PreparedDocument, SourceMatch, compare, prepare_document
 from plagiarism.search import (
     fetch_page_text,
@@ -94,10 +108,13 @@ from plagiarism.search import (
 )
 from plagiarism.text_utils import (
     STOP_WORDS,
+    content_stem,
     count_evasion_marks,
+    extract_cited_links,
     is_content_word,
     strip_bibliography,
     text_fingerprint,
+    tokenize,
 )
 
 logger = logging.getLogger(__name__)
@@ -141,7 +158,34 @@ _NAMES = {
     "serper": "Google (Serper)", "brave_api": "Brave Search API", "google_cse": "Google CSE", "searxng": "SearXNG",
     "openalex": "OpenAlex", "crossref": "Crossref", "wikipedia": "Wikipedia",
     "alicia": "ALICIA (repositorio nacional del Perú)", "lareferencia": "LA Referencia (repositorios de Latinoamérica)",
+    "citado": "Enlaces citados en el documento", "escaneo": "Escaneo de sitios",
 }
+# Proveedores propios: enlace citado en el documento y página hallada al escanear un sitio.
+CITED_PROVIDER = "citado"
+SCAN_PROVIDER = "escaneo"
+# No se escanean a fondo: plataformas enormes (millones de páginas) o que solo se leen por API.
+_NO_SCAN_HOSTS = (
+    "wikipedia.org", "wikimedia.org", "google.com", "youtube.com", "facebook.com", "instagram.com", "twitter.com",
+    "x.com", "tiktok.com", "pinterest.com", "linkedin.com", "medium.com", "reddit.com", "quora.com",
+    "github.com", "microsoft.com", "apple.com", "doi.org", "handle.net", "researchgate.net", "academia.edu",
+    "scielo.org", "redalyc.org", "dialnet.unirioja.es", "sciencedirect.com", "springer.com", "core.ac.uk",
+    "arxiv.org", "semanticscholar.org", "taringa.net",
+)
+# Solo el dominio de la plataforma: cada blog (miblog.blogspot.com) sí se escanea.
+_NO_SCAN_EXACT = ("blogspot.com", "wordpress.com")
+_NO_SCAN_HINTS = ("repositorio", "repository", "biblioteca", "ojs", "revistas")
+_SCAN_METHOD_LABELS = {"wordpress": "buscador de WordPress", "blogger": "buscador de Blogger",
+                       "sitemap": "mapa del sitio", "enlaces": "enlaces internos", "indicada": "página indicada"}
+# Palabras muy frecuentes en cualquier trabajo académico: no sirven para encontrar páginas del tema.
+_GENERIC_WORDS = frozenset("""
+sistema sistemas datos informacion proceso procesos desarrollo usuario usuarios trabajo investigacion proyecto
+analisis forma parte traves manera general nivel tipo caso tiempo ejemplo mediante cuales puede pueden debe
+deben ademas segun cada mismo misma importante diferentes permite realizar utilizar objetivo objetivos
+resultados capitulo figura tabla fuente elaboracion propia presente siguiente siguientes acuerdo respecto
+dentro durante mayor menor nuevo nueva primer primera segundo estudio estudios tener hacer cuenta momento
+which their there these would other using based system systems information process development research
+study results figure table
+""".split())
 
 
 def _label(name: str) -> str:
@@ -161,6 +205,10 @@ class Candidate:
     fulltext: bool = False  # descargar el texto completo aunque ya haya resumen (tesis, artículos abiertos)
     academic: bool = False  # resumen académico recuperado del índice local
     site: bool = False  # hallada por la búsqueda dirigida a tiendas, sitios de tareas y foros
+    cited: bool = False  # enlace o DOI citado en el propio documento
+    scan_host: str = ""  # sitio escaneado donde se halló (plagiarism.site_scan)
+    best_rank: int = 999  # mejor posición en los resultados de una consulta (0 = primero)
+    overlap: int | None = None  # huellas del documento en su título y fragmento (calculado al ordenar)
 
     @property
     def source_type(self) -> str:
@@ -225,11 +273,18 @@ def _detect_language(doc: PreparedDocument) -> str:
 
 
 class _Analysis:
-    def __init__(self, text: str, progress: ProgressFn, analysis_id: str | None):
+    def __init__(self, text: str, progress: ProgressFn, analysis_id: str | None, scan_sites: list[str] | None = None):
         self.progress = progress
         self.analysis_id = analysis_id
         body, self.bibliography_excluded = strip_bibliography(text) if EXCLUDE_BIBLIOGRAPHY else (text, False)
         self.doc = prepare_document(body)
+        # Escaneo sin buscadores: enlaces que cita el documento completo (con sus referencias) y
+        # sitios que pidió el usuario.
+        self.cited_links = extract_cited_links(text, MAX_CITED_LINKS) if MAX_CITED_LINKS > 0 else []
+        self.user_sites = list(dict.fromkeys(scan_sites or []))[:MAX_USER_SCAN_SITES]
+        self.keywords, self.scan_queries = self._doc_keywords()
+        self.scan_sites_done: list[dict] = []
+        self.scanned_hosts: set[str] = set()
         self.text_hash = text_fingerprint(body)
         self.evasion = count_evasion_marks(body)
         self.lang = _detect_language(self.doc)
@@ -282,7 +337,31 @@ class _Analysis:
     # ------------------------------------------------------------- utilidades
     def _sentence_ok(self, i: int) -> bool:
         s = self.doc.sentences[i]
-        return s.end_token - s.start_token >= 10 and len(self.doc.sentence_stems[i]) >= 5
+        length = s.end_token - s.start_token
+        if length < 10 or len(self.doc.sentence_stems[i]) < 5:
+            return False
+        # Una entrada bibliográfica que quedó en el cuerpo no se busca: coincide con la web por ser cita.
+        refs = sum(1 for t in range(s.start_token, s.end_token) if t in self.doc.references)
+        return refs < 0.5 * length
+
+    def _doc_keywords(self) -> tuple[set[str], list[str]]:
+        """Raíces de las 40 palabras más frecuentes del documento (sin palabras genéricas) y
+        búsquedas cortas para el buscador interno de un sitio (escaneo de sitios)."""
+        counts: dict[str, int] = {}
+        surface: dict[str, str] = {}
+        for t, w in enumerate(self.doc.tokens.words):
+            if len(w) < 5 or not is_content_word(w) or w in _GENERIC_WORDS or t in self.doc.references:
+                continue
+            stem = content_stem(w)
+            counts[stem] = counts.get(stem, 0) + 1
+            if stem not in surface:
+                a, b = self.doc.tokens.spans[t]
+                surface[stem] = self.doc.text[a:b].lower()
+        top = sorted(counts, key=lambda s: (-counts[s], s))[:40]
+        queries = [surface[s] for s in top[:3]]
+        if len(top) >= 2:
+            queries.insert(0, f"{surface[top[0]]} {surface[top[1]]}")
+        return set(top), queries
 
     def _broad_query(self, idx: int) -> str:
         s = self.doc.sentences[idx]
@@ -348,7 +427,8 @@ class _Analysis:
         return sum(1 for p in range(s.start_token, s.end_token) if p in covered) / max(1, s.end_token - s.start_token)
 
     def _add_results(self, results: list[dict], site: bool = False) -> None:
-        for r in results:
+        """Incorpora los resultados de UNA consulta, en su orden (la posición cuenta al priorizar)."""
+        for rank, r in enumerate(results):
             url = normalize_url(r.get("url", ""))
             if not url:
                 continue
@@ -357,13 +437,16 @@ class _Analysis:
                 cand = self.candidates[url] = Candidate(url=url)
             cand.site = cand.site or site
             cand.hits += 1
+            cand.best_rank = min(cand.best_rank, int(r.get("rank", rank)))
             if r.get("provider"):
                 cand.providers.add(r["provider"])
             title = (r.get("title") or "")[:220]
             if title and (not cand.title or title < cand.title):
                 cand.title = title
+                cand.overlap = None
             if len(r.get("snippet") or "") > len(cand.snippet):
                 cand.snippet = r["snippet"][:1500]
+                cand.overlap = None
             if len(r.get("content") or "") > len(cand.provided_content):
                 cand.provided_content = r["content"]
 
@@ -491,7 +574,7 @@ class _Analysis:
             stats = self.keyed_stats.setdefault(name, {"ok": 0, "fail": 0, "skipped": 0})
             if status in ("ok", "empty"):
                 stats["ok"] += 1
-                return True, list(res or [])
+                return True, [{**r, "rank": i} for i, r in enumerate(res or [])]
             stats["fail" if status == "fail" else "skipped"] += 1
             await self._announce_pause(name)
 
@@ -518,7 +601,8 @@ class _Analysis:
                 stats["ok"] += 1
                 engines_with_results += 1
                 any_response = True
-                collected.extend(res)
+                # Posición dentro de la lista de cada buscador (el primero de cada uno vale lo mismo).
+                collected.extend({**r, "rank": i} for i, r in enumerate(res))
             elif status == "empty" and not strict_empty:
                 any_response = True
             elif status == "skipped":
@@ -721,6 +805,114 @@ class _Analysis:
         self.local["repository"] = len(urls)
         return urls
 
+    # ------------------------------------------------------------- escaneo sin buscadores
+    async def _cited_sources(self) -> list[str]:
+        """Enlaces y DOI que cita el documento: se comparan siempre (copiar de una fuente citada
+        sin comillas también es copia). Solo direcciones públicas."""
+        if not self.cited_links:
+            return []
+        verdicts = await asyncio.gather(*(netguard.is_public_url(u) for u in self.cited_links))
+        urls: list[str] = []
+        for link, public in zip(self.cited_links, verdicts):
+            url = normalize_url(link)
+            if not public or not url:
+                continue
+            self._add_results([{"url": url, "title": "", "provider": CITED_PROVIDER}])
+            self.candidates[url].cited = True
+            urls.append(url)
+        if urls:
+            await self._activity(f"El documento cita {len(urls)} enlaces: se comparan todos", stage="scan",
+                                 total=len(urls), log=f"Enlaces citados en el documento: {len(urls)}")
+        return urls
+
+    def _scannable(self, host: str) -> bool:
+        if not host or host in self.scanned_hosts:
+            return False
+        bare = host[4:] if host.startswith("www.") else host
+        if bare in _NO_SCAN_EXACT or any(bare == h or bare.endswith("." + h) for h in _NO_SCAN_HOSTS):
+            return False
+        if any(hint in bare for hint in _NO_SCAN_HINTS):
+            return False  # repositorios y revistas: se consultan por sus APIs
+        # Tiendas y sitios de tareas: millones de páginas; ya se buscan con la búsqueda dirigida.
+        return sites.host_category(host) not in ("tienda", "tareas")
+
+    def _scan_targets(self) -> list[tuple[str, str]]:
+        """(sitio, página con coincidencia) a escanear a fondo: primero los sitios con
+        coincidencias; luego los que aparecen 3 o más veces en los resultados (sitios del tema)."""
+        weight: dict[str, int] = {}
+        seed: dict[str, tuple[int, str]] = {}
+        for url, m in self.matches.items():
+            host = urlsplit(url).netloc.lower()
+            if not url.startswith("http") or not m.covered_words or not self._scannable(host):
+                continue
+            weight[host] = weight.get(host, 0) + 1000 + len(m.covered_words)
+            if len(m.covered_words) > seed.get(host, (0, ""))[0]:
+                seed[host] = (len(m.covered_words), url)
+        frequent: dict[str, int] = {}
+        for c in self.candidates.values():
+            host = urlsplit(c.url).netloc.lower()
+            if c.url.startswith("http") and not c.cited and not c.scan_host:
+                frequent[host] = frequent.get(host, 0) + 1
+        for host, n in frequent.items():
+            if n >= 3 and self._scannable(host):
+                weight[host] = weight.get(host, 0) + n
+        ordered = sorted(weight, key=lambda h: (-weight[h], h))[:MAX_SCAN_SITES]
+        return [(h, seed.get(h, (0, ""))[1]) for h in ordered]
+
+    async def _scan_sites(self, targets: list[tuple[str, str]], per_site: int, by_user: bool) -> None:
+        """Escanea sitios (plagiarism.site_scan) y agrega sus páginas relacionadas como candidatas."""
+        if not targets:
+            return
+        names = [site_scan.site_parts(site)[0] for site, _ in targets]
+        self.scanned_hosts.update(names)
+        # Por qué se escanea cada sitio (se muestra en el informe).
+        matched_hosts = {urlsplit(url).netloc.lower() for url, m in self.matches.items() if m.covered_words}
+        who = "los sitios que indicaste" if by_user else "sitios relacionados con tu texto"
+        await self._activity(f"Escaneando {who}: {', '.join(names[:3])}{'…' if len(names) > 3 else ''}",
+                             stage="scan", sites=", ".join(names),
+                             log=f"Escaneo de {who}: {', '.join(names)}")
+        compared = set(self.matches)
+
+        async def one(site: str, seed_url: str) -> site_scan.ScanResult:
+            try:
+                return await asyncio.wait_for(
+                    site_scan.discover(site, self.keywords, self.scan_queries, per_site, seed_url, compared),
+                    timeout=self._remaining(120.0))
+            except Exception as exc:  # un sitio que falla no detiene el análisis
+                logger.info("escaneo de %s falló: %r", site, exc)
+                return site_scan.ScanResult(site=site_scan.site_parts(site)[0], note="no respondió a tiempo")
+
+        results = await asyncio.gather(*(one(site, seed) for site, seed in targets))
+        for (site, _), res in zip(targets, results):
+            pages = list(res.pages)
+            host, _, full = site_scan.site_parts(site)
+            if by_user and urlsplit(full).path not in ("", "/") and await netguard.is_public_url(full):
+                # El usuario indicó una página concreta: también se compara esa página.
+                pages.insert(0, {"url": full, "title": "", "method": "indicada"})
+            self._add_results([{"url": p["url"], "title": p.get("title", ""), "provider": SCAN_PROVIDER}
+                               for p in pages])
+            for p in pages:
+                cand = self.candidates.get(normalize_url(p["url"]))
+                if cand is not None:
+                    cand.scan_host = res.site or host
+            reason = "usuario" if by_user else ("coincidencias" if site.lower() in matched_hosts else "frecuente")
+            self.scan_sites_done.append({"site": res.site or host, "by_user": by_user, "reason": reason,
+                                         "methods": res.methods, "pages_found": len(pages), "note": res.note})
+            how = ", ".join(_SCAN_METHOD_LABELS.get(m, m) for m in res.methods) or res.note
+            await self._activity(f"{res.site or host}: {len(pages)} páginas relacionadas", stage="scan",
+                                 sites=res.site or host, total=len(pages),
+                                 log=f"Escaneo de {res.site or host}: {len(pages)} páginas ({how})"[:160])
+
+    @staticmethod
+    async def _finish_scan(task: asyncio.Task | None) -> None:
+        """Espera un escaneo de sitios lanzado en paralelo; si falla, el análisis sigue."""
+        if task is None:
+            return
+        try:
+            await task
+        except Exception as exc:
+            logger.warning("escaneo de sitios falló: %r", exc)
+
     # ------------------------------------------------------------- descarga y comparación
     def _schedule_index(self, cand: Candidate, text: str | None) -> None:
         """Agrega lo descargado al índice local (en segundo plano) para futuros análisis."""
@@ -804,26 +996,55 @@ class _Analysis:
             covered |= m.covered_words
         return covered
 
-    def _to_fetch(self) -> list[str]:
-        ordered = sorted(self.candidates.values(), key=lambda c: (-c.hits, c.url))
-        top = ordered[:MAX_SOURCES_TO_CHECK]
-        # Tesis y artículos abiertos: se descarga el texto completo (vía su PDF) de los más
-        # citados por las búsquedas; del resto se compara el resumen.
-        for c in top:
-            if self.fulltext_used >= MAX_REPOSITORY_FULLTEXT:
-                break
-            if (c.url not in self.matches and c.provided_content and not c.fulltext
-                    and c.providers & _FULLTEXT_PROVIDERS):
+    def _snippet_overlap(self, cand: Candidate) -> int:
+        """Huellas del documento (frases de SHINGLE_SIZE palabras) en el título y el fragmento
+        que mostró el buscador: si las hay, la página casi seguro contiene el texto."""
+        if cand.overlap is None:
+            words = tokenize(f"{cand.title} \n {cand.snippet}").words
+            grams = {tuple(words[i:i + SHINGLE_SIZE]) for i in range(len(words) - SHINGLE_SIZE + 1)}
+            cand.overlap = sum(1 for g in grams if g in self.doc.shingle_positions)
+        return cand.overlap
+
+    def _priority(self, cand: Candidate) -> tuple:
+        """Orden de descarga: enlaces citados; páginas cuyo fragmento ya contiene frases del
+        documento; las que aparecen en varias búsquedas; y luego los primeros resultados de
+        cada consulta por turnos (todos los primeros, luego todos los segundos...). El desempate
+        es un hash estable: el orden alfabético favorecía siempre a los mismos sitios."""
+        return (not cand.cited, -min(self._snippet_overlap(cand), 8), -min(cand.hits, 3),
+                cand.best_rank, _stable_rank(cand.url))
+
+    def _to_fetch(self, limit: int) -> list[str]:
+        """Fuentes aún no comparadas que se verifican en esta ronda: hasta `limit` descargas en
+        orden de prioridad, más los cupos propios de la búsqueda dirigida y del escaneo de sitios.
+        Las fuentes con texto entregado por una API (resúmenes) no cuestan descargas: entran todas."""
+        ordered = sorted((c for c in self.candidates.values() if c.url not in self.matches), key=self._priority)
+        selected: list[str] = []
+        downloads = 0
+        for c in ordered:
+            # Tesis y artículos abiertos: se descarga el texto completo (vía su PDF) de los primeros
+            # en prioridad; del resto se compara el resumen.
+            if (downloads < limit and self.fulltext_used < MAX_REPOSITORY_FULLTEXT and c.provided_content
+                    and not c.fulltext and c.providers & _FULLTEXT_PROVIDERS):
                 c.fulltext = True
                 self.fulltext_used += 1
-        selected = [c.url for c in top]
-        # Lo hallado en tiendas, sitios de tareas y foros (búsqueda dirigida) tiene cupo propio: con
-        # muchos candidatos, los artículos de la búsqueda general lo dejarían fuera.
-        rest = ordered[MAX_SOURCES_TO_CHECK:]
-        selected += [c.url for c in rest if c.site and c.needs_fetch and c.url not in self.matches][:MAX_SITE_SOURCES]
-        # Las fuentes con texto entregado por una API no cuestan descargas: entran todas.
-        selected += [c.url for c in rest if not c.needs_fetch]
-        return [u for u in selected if u not in self.matches]
+            if not c.needs_fetch:
+                selected.append(c.url)
+            elif downloads < limit:
+                selected.append(c.url)
+                downloads += 1
+        chosen = set(selected)
+        # Lo hallado en tiendas, sitios de tareas y foros (búsqueda dirigida) y al escanear sitios
+        # tiene cupo propio: con muchos candidatos, los artículos de la búsqueda general lo dejarían fuera.
+        site_left = MAX_SITE_SOURCES
+        for c in ordered:
+            if c.url in chosen:
+                continue
+            if c.scan_host:
+                selected.append(c.url)  # el escaneo ya limitó cuántas páginas aporta cada sitio
+            elif c.site and site_left > 0:
+                selected.append(c.url)
+                site_left -= 1
+        return selected
 
     # ------------------------------------------------------------- pasadas
     async def run(self) -> PlagiarismReport:
@@ -837,11 +1058,19 @@ class _Analysis:
         await self._activity("Pasada 1/4: revisando fuentes que la plataforma ya conoce...", stage="pass",
                              log=f"Pasada 1: {len(searchable)} oraciones del documento se pueden investigar")
         known = await self._known_sources()
-        if known:
-            await self._fetch_and_compare(known, 10, 14, "Fuentes conocidas")
+        cited = await self._cited_sources()
+        first = list(dict.fromkeys(known + cited))
+        if first:
+            await self._fetch_and_compare(first, 10, 14, "Enlaces citados y fuentes conocidas" if cited
+                                          else "Fuentes conocidas")
         covered = self._covered()
         pending = [i for i in searchable if self._sentence_coverage(i, covered) < 0.3]
         self.pending_after_local = len(pending)
+
+        # Sitios que pidió el usuario: se escanean mientras se busca (no usan los buscadores).
+        user_scan = (asyncio.create_task(self._scan_sites([(s, "") for s in self.user_sites], MAX_USER_SCAN_PAGES,
+                                                          by_user=True))
+                     if self.user_sites else None)
 
         # Pasada 1b: solo lo que sigue sin fuente se busca fuera.
         self.pct = 14
@@ -874,9 +1103,11 @@ class _Analysis:
         else:
             await self._activity("Todo el texto coincide con fuentes ya conocidas: no hace falta buscar en internet.",
                                  stage="pass", log="Pasada 1: todo el texto tiene fuente conocida")
-        self.passes.append({"pass": 1, "known_sources": len(known), "web_queries": len(web_q), "api_queries": len(api_q),
+        await self._finish_scan(user_scan)
+        self.passes.append({"pass": 1, "known_sources": len(known), "cited_links": len(cited),
+                            "web_queries": len(web_q), "api_queries": len(api_q),
                             "wikipedia_phrases": len(phrase_q), "repository_queries": len(repo_q),
-                            "site_queries": len(site_q), "failed": len(failed)})
+                            "site_queries": len(site_q), "user_sites": len(self.user_sites), "failed": len(failed)})
 
         # Pasada 2
         self.current_pass, self.pct = 2, 28
@@ -895,7 +1126,7 @@ class _Analysis:
             failed = await self._search_round(failed, [], 28, 33, "Pasada 2/4", strict_empty=False)
         self.passes.append({"pass": 2, "retried": retried, "still_failed": len(failed)})
 
-        to_fetch = self._to_fetch()
+        to_fetch = self._to_fetch(MAX_SOURCES_TO_CHECK)
         self.pct = 33
         await self._activity(f"Verificando {len(to_fetch)} fuentes candidatas...", stage="pass",
                              log=f"Verificando {len(to_fetch)} fuentes candidatas")
@@ -904,8 +1135,13 @@ class _Analysis:
         # Pasada 3: oraciones aún sin fuente.
         self.current_pass, self.pct = 3, 50
         web_q, api_q3, phrase_q3, repo_q3, site_q3 = [], [], [], [], []
+        scan_targets: list[tuple[str, str]] = []
         before = len(self.candidates)
         if self.deadline - time.monotonic() > 30:
+            # Escaneo a fondo de los sitios con coincidencias, mientras se hacen las búsquedas.
+            scan_targets = self._scan_targets() if MAX_SCAN_SITES > 0 else []
+            auto_scan = (asyncio.create_task(self._scan_sites(scan_targets, MAX_SCAN_PAGES_PER_SITE, by_user=False))
+                         if scan_targets else None)
             covered = self._covered()
             uncovered = [i for i in searchable if self._sentence_coverage(i, covered) < 0.3]
             picks = _spread_pick(uncovered, MAX_QUERIES_PASS3, score)
@@ -924,13 +1160,18 @@ class _Analysis:
                                      log=f"Pasada 3: {len(uncovered)} oraciones aún sin fuente")
                 await self._search_round(web_q, api_q3, 50, 58, "Pasada 3/4", strict_empty=False,
                                          phrase_queries=phrase_q3, repo_queries=repo_q3, site_jobs=site_q3)
-                await self._fetch_and_compare(self._to_fetch(), 58, 64, "Verificando nuevas fuentes")
+            await self._finish_scan(auto_scan)
+            # Hasta la mitad de MAX_SOURCES_TO_CHECK descargas nuevas (frases exactas, sitios escaneados).
+            new_sources = self._to_fetch(max(1, MAX_SOURCES_TO_CHECK // 2))
+            if new_sources:
+                await self._fetch_and_compare(new_sources, 58, 64, "Verificando nuevas fuentes")
         else:
             await self._activity("Tiempo máximo alcanzado: se omite la pasada 3.", stage="pass",
                                  log="Pasada 3 omitida por tiempo")
         self.passes.append({"pass": 3, "web_queries": len(web_q), "api_queries": len(api_q3),
                             "wikipedia_phrases": len(phrase_q3), "repository_queries": len(repo_q3),
-                            "site_queries": len(site_q3), "new_sources": len(self.candidates) - before})
+                            "site_queries": len(site_q3), "scanned_sites": len(scan_targets),
+                            "new_sources": len(self.candidates) - before})
 
         # Pasada 4: verificación.
         self.current_pass, self.pct = 4, 64
@@ -1018,6 +1259,27 @@ class _Analysis:
         para_all -= exact_all
         quoted_all -= exact_all | para_all
         flagged = [s for s in sources if s["similarity"] >= SOURCE_FLAG_COVERAGE]
+
+        # Qué se revisó: fuentes comparadas por tipo, enlaces citados y sitios escaneados.
+        checked_by_type: dict[str, int] = {}
+        for url in self.matches:
+            cand = self.candidates.get(url)
+            stype = cand.source_type if cand else "web"
+            checked_by_type[stype] = checked_by_type.get(stype, 0) + 1
+        cited = [c for c in self.candidates.values() if c.cited]
+        scan_sites = []
+        for entry in self.scan_sites_done:
+            pages = [c for c in self.candidates.values() if c.scan_host == entry["site"]]
+            scan_sites.append({**entry,
+                               "pages_checked": sum(1 for c in pages if c.url in self.matches),
+                               "pages_matched": sum(1 for c in pages
+                                                    if c.url in self.matches and self.matches[c.url].covered_words)})
+        web_scan = {
+            "cited_links": len(self.cited_links),
+            "cited_checked": sum(1 for c in cited if c.url in self.matches),
+            "cited_matched": sum(1 for c in cited if c.url in self.matches and self.matches[c.url].covered_words),
+            "sites": scan_sites,
+        }
         overall = pct(len(exact_all | para_all))
         reliability, reliability_note = self._reliability()
         web_search_failed = bool(self.web_queries_total and not self.web_queries_ok)
@@ -1059,6 +1321,9 @@ class _Analysis:
                 "busy_skipped": self.busy,
             },
             "search_passes": self.passes,
+            "checked_by_type": dict(sorted(checked_by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "web_scan": web_scan,
+            "scan_sites": self.user_sites,
             "text_hash": self.text_hash,
         }
         return PlagiarismReport(sources=sources, stats=stats, sources_checked=len(self.matches), passes=self.passes)
@@ -1068,7 +1333,9 @@ async def run_plagiarism_check(
     text: str,
     progress: ProgressFn | None = None,
     analysis_id: str | None = None,
+    scan_sites: list[str] | None = None,
 ) -> PlagiarismReport:
+    """scan_sites: sitios (dominios o URLs) que el usuario pidió escanear además de la búsqueda."""
     # Preparar el documento (tokenizar, dividir en oraciones) usa CPU: en un hilo aparte.
-    analysis = await asyncio.to_thread(_Analysis, text, progress or _noop, analysis_id)
+    analysis = await asyncio.to_thread(_Analysis, text, progress or _noop, analysis_id, scan_sites)
     return await analysis.run()

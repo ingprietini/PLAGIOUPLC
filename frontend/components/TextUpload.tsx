@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useRef, useCallback } from "react"
+import { useState, useRef } from "react"
 import { Button } from "@/components/ui/button"
 import { uploadFile, submitAnalysis } from "@/lib/api"
 
@@ -14,15 +14,23 @@ const FORMAT_LABELS: Record<string, string> = {
   ".odt": "OpenDocument",
 }
 
+const MAX_SCAN_SITES = 5
+
 interface TextUploadProps {
-  onAnalyze: (text: string, title?: string) => void
+  onAnalyze: (text: string, title?: string, scanSites?: string) => void
   onFileUpload: (analysisId: string, title?: string) => void
   isAnalyzing: boolean
+}
+
+/** Sitios escritos por el usuario (separados por comas, espacios o líneas). */
+function splitSites(value: string): string[] {
+  return value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
 }
 
 export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadProps) {
   const [text, setText] = useState("")
   const [title, setTitle] = useState("")
+  const [scanSites, setScanSites] = useState("")
   const [fileName, setFileName] = useState<string | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
@@ -30,20 +38,28 @@ export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadP
 
   const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0
 
-  const handleDrop = useCallback((e: React.DragEvent) => {
+  // Sin useCallback: debe usar el título y los sitios escritos más recientes.
+  const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
     setIsDragging(false)
     const file = e.dataTransfer.files[0]
     if (file) handleFileProcess(file)
-  }, [])
+  }
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (file) handleFileProcess(file)
   }
 
+  const sitesError =
+    splitSites(scanSites).length > MAX_SCAN_SITES ? `Puedes indicar hasta ${MAX_SCAN_SITES} sitios para escanear.` : null
+
   const handleFileProcess = async (file: File) => {
     setUploadError(null)
+    if (sitesError) {
+      setUploadError(sitesError)
+      return
+    }
     const ext = "." + file.name.split(".").pop()?.toLowerCase()
 
     if (ext === ".txt") {
@@ -59,7 +75,7 @@ export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadP
     }
 
     try {
-      const result = await uploadFile(file)
+      const result = await uploadFile(file, scanSites)
       setFileName(file.name)
       const derivedTitle = title || file.name.replace(/\.[^/.]+$/, "").replace(/[_-]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
       onFileUpload(result.id, derivedTitle)
@@ -74,7 +90,11 @@ export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadP
       setUploadError("El texto debe tener al menos 50 palabras para analizar.")
       return
     }
-    onAnalyze(text.trim(), title.trim() || undefined)
+    if (sitesError) {
+      setUploadError(sitesError)
+      return
+    }
+    onAnalyze(text.trim(), title.trim() || undefined, scanSites.trim() || undefined)
   }
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -100,6 +120,28 @@ export function TextUpload({ onAnalyze, onFileUpload, isAnalyzing }: TextUploadP
           placeholder="Ej: Tesis de grado, Artículo científico..."
           className="w-full rounded-lg border border-gray-300 px-4 py-2 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
         />
+      </div>
+
+      <div>
+        <label htmlFor="scan-sites" className="block text-sm font-medium text-gray-700 mb-1">
+          Escanear también estos sitios web (opcional)
+        </label>
+        <input
+          id="scan-sites"
+          type="text"
+          value={scanSites}
+          onChange={(e) => setScanSites(e.target.value)}
+          placeholder="Ej: miblog.blogspot.com, www.ejemplo.com/articulo"
+          className={`w-full rounded-lg border px-4 py-2 text-sm focus:outline-none focus:ring-1 ${
+            sitesError
+              ? "border-red-300 focus:border-red-500 focus:ring-red-500"
+              : "border-gray-300 focus:border-primary-500 focus:ring-primary-500"
+          }`}
+        />
+        <p className={`mt-1 text-xs ${sitesError ? "text-red-600" : "text-gray-500"}`}>
+          {sitesError ??
+            `Hasta ${MAX_SCAN_SITES} sitios separados por comas (escríbelos antes de subir el archivo). Se revisan sus páginas sobre los temas del documento con su buscador interno, su mapa del sitio y sus enlaces, además de la búsqueda en internet. Los enlaces que cita el documento se revisan siempre.`}
+        </p>
       </div>
 
       <div

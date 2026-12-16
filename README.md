@@ -138,6 +138,7 @@ Enviar texto para análisis.
 |---|---|---|---|
 | `text` | string | sí | Texto a analizar (50–100k palabras) |
 | `title` | string | no | Título opcional del análisis |
+| `scan_sites` | string | no | Hasta 5 sitios (dominios o URLs, separados por comas o espacios) que se escanean a fondo además de la búsqueda. Solo dominios públicos en los puertos 80/443 |
 
 **Response** `200`:
 
@@ -149,7 +150,8 @@ Enviar texto para análisis.
 }
 ```
 
-**Errors**: `400` si el texto excede 100k palabras o tiene menos de 50.
+**Errors**: `400` si el texto excede 100k palabras o tiene menos de 50, o si `scan_sites` tiene un
+sitio no válido (dirección IP, nombre interno, otro puerto) o más de 5.
 
 ---
 
@@ -162,6 +164,7 @@ Subir archivo para análisis. El backend extrae el texto y lo almacena.
 | Campo | Tipo | Obligatorio | Descripción |
 |---|---|---|---|
 | `file` | file | sí | `.txt`, `.pdf`, `.docx`, `.doc`, `.odt` (máx. 50 MB) |
+| `scan_sites` | string | no | Igual que en `POST /api/analyze` |
 
 **Response** `200`:
 
@@ -400,18 +403,25 @@ Conectarse después de crear un análisis (`POST /api/analyze` o `POST /api/uplo
 
 ### Detección de plagio
 
-| Algoritmo | Técnica | Detecta |
-|---|---|---|
-| **Winnowing** | Fingerprinting con k-gramas (k=30, w=75) + similitud Jaccard | Copias textuales y casi textuales |
-| **TF-IDF** | Vectorización (1-3 gramas) + similitud coseno | Coincidencias conceptuales y parafraseo |
-| **Scoring combinado** | `max(winnowing, tfidf) + min(winnowing, tfidf) * 0.3` | Base de similitud; luego se ajusta por calidad del contenido y extensión de la página |
+Cada fuente se compara con el documento por separado (`plagiarism/alignment.py`); la similitud
+es la parte del documento cuyas palabras proceden de alguna fuente.
 
-- **Búsqueda web**: genera consultas a partir de fragmentos de oraciones, cláusulas y ventanas deslizantes, y agrega consultas de frases exactas. Por defecto se muestrean hasta 50 fragmentos por estrategia; la concurrencia es de 5 solicitudes, con timeout de 15 segundos por consulta.
-- **Normalización de fuentes**: elimina parámetros de consulta y fragmentos de la URL para deduplicar resultados; limpia y limita snippets y contenido.
-- **Contenido web**: intenta recuperar y extraer texto HTML de hasta 500 fuentes (configurable); elimina scripts, estilos y texto de boilerplate. Si no se obtiene el HTML, conserva el contenido/snippet del buscador.
-- **Verificación**: compara el contenido enriquecido con Winnowing y TF-IDF, incluyendo fuentes con similitud TF-IDF suficiente aunque no tengan coincidencias textuales verificables.
-- **Métricas por fuente**: `raw_similarity`, `match_confidence` (0–1), `content_quality` (0–1), `short_page_penalty` (0–0.45) y `source_word_count`. La similitud mostrada se ajusta por calidad y longitud; una similitud temática no implica una coincidencia textual.
-- **Stop words**: selección heurística entre español e inglés para TF-IDF.
+| Tipo | Técnica | Detecta |
+|---|---|---|
+| **Copia literal** | Huellas de 5 palabras normalizadas como semillas, extendidas palabra por palabra mientras ambos textos sigan iguales. Los tramos se unen solo si están en el mismo orden y a la misma distancia en el documento y en la fuente, con hasta `MATCH_GAP_WORDS` palabras cambiadas | Párrafos copiados, también con retoques |
+| **Paráfrasis** | TF-IDF de n-gramas de caracteres entre oraciones, ajustado solo con ese par documento-fuente, más coincidencia de raíces | Oraciones reescritas, reordenadas o con sinónimos |
+| **Citas** | Tramos literales entre comillas | Se informan como cita y no suman a la similitud (`EXCLUDE_QUOTES`) |
+
+- **Tramo mínimo**: `MIN_MATCH_WORDS` palabras con al menos `MIN_MATCH_CONTENT_WORDS` palabras con
+  contenido distintas. Así una frase hecha ("de la base de datos") o una celda repetida de una
+  tabla no se informa como copia.
+- **No son copia**: la bibliografía del documento (`EXCLUDE_BIBLIOGRAPHY`; también líneas sueltas con
+  formato de referencia), la lista de referencias de la fuente y títulos de obras citados.
+- **Fragmentos alineados**: cada coincidencia guarda el fragmento del documento y el de la fuente
+  que coinciden de verdad, con la posición para resaltarlos en pantalla.
+- **Lectura del documento**: los DOCX se leen en orden (párrafos, tablas y controles de contenido) y
+  los títulos, celdas y elementos de lista se tratan como oraciones separadas.
+- **Determinista**: el mismo documento y la misma fuente dan siempre el mismo valor.
 
 ### Detección de texto generado por IA
 
@@ -543,6 +553,26 @@ compartido cuando recibe muchas consultas. En Render se ve como "Consultas web r
    vacías (AliExpress, Temu) o rechazan la descarga directa (403 de Cloudflare, Studocu) se leen
    con un navegador remoto si se configura `PAGE_READER_URL`; si no, se comparan con el
    fragmento que dio el buscador.
+9. **Enlaces citados en el documento** (`MAX_CITED_LINKS`). Las URL y los DOI que aparecen en el
+   texto o en sus referencias se descargan y comparan siempre, sin depender de un buscador:
+   copiar de una fuente citada sin comillas también es copia.
+10. **Escaneo de sitios** (`plagiarism/site_scan.py`). Un buscador devuelve pocas páginas por
+    consulta, pero cuando una página coincide, el mismo sitio suele tener más páginas copiadas.
+    Se escanean a fondo los sitios con coincidencias y los que aparecen 3 o más veces en los
+    resultados (`MAX_SCAN_SITES`), y los que indique el usuario en el formulario (`scan_sites`).
+    Por cada sitio se buscan páginas sobre los temas del documento con su buscador interno
+    (WordPress, Blogger), su mapa del sitio (`sitemap.xml`, también comprimido) y sus enlaces
+    internos, y se comparan las más relacionadas. Se respeta `robots.txt` y el ritmo por sitio.
+    No se escanean tiendas, sitios de tareas, repositorios ni redes sociales: ya se buscan con
+    `site:` o con sus APIs.
+11. **Orden de descarga**. Con más candidatos que `MAX_SOURCES_TO_CHECK`, se descargan primero los
+    enlaces citados, luego las páginas cuyo fragmento del buscador ya contiene frases del
+    documento, las que aparecen en varias búsquedas y los primeros resultados de cada consulta.
+
+Las descargas solo van a direcciones públicas de internet (`plagiarism/netguard.py`): se rechazan
+`localhost`, IP privadas, el servicio de metadatos de la nube y nombres internos, también en las
+redirecciones. Así un enlace en el documento o un sitio indicado por el usuario no puede hacer que
+el servidor pida direcciones de su red interna.
 
 Además, todas las peticiones pasan por `plagiarism/traffic.py`:
 
@@ -568,6 +598,11 @@ Además, todas las peticiones pasan por `plagiarism/traffic.py`:
 | `SITES_PER_QUERY` | `10` | Sitios por consulta con Google (`site:a OR site:b ...`) |
 | `MAX_SITE_QUERIES` | `20` | Consultas dirigidas a esos sitios en la pasada 1 (la pasada 3 hace la mitad) |
 | `MAX_SITE_SOURCES` | `20` | Páginas de esos sitios que se descargan con cupo propio |
+| `MAX_CITED_LINKS` | `25` | Enlaces y DOI citados en el documento que se comparan. `0` = desactivado |
+| `MAX_SCAN_SITES` | `4` | Sitios que se escanean a fondo por análisis (con coincidencias o frecuentes). `0` = desactivado |
+| `MAX_SCAN_PAGES_PER_SITE` | `10` | Páginas relacionadas de cada sitio escaneado que se comparan |
+| `MAX_USER_SCAN_SITES` | `5` | Sitios que el usuario puede pedir escanear |
+| `MAX_USER_SCAN_PAGES` | `15` | Páginas relacionadas de cada sitio indicado por el usuario que se comparan |
 | `PAGE_READER_URL` / `PAGE_READER_KEY` | — | Lector con navegador para páginas armadas con JavaScript o protegidas, con el formato de [Jina Reader](https://jina.ai/reader/) (p. ej. `https://r.jina.ai/` o una instancia propia). Recibe solo la URL de la fuente. Ritmo: `PROVIDER_LIMITS=reader=...`; cupo diario: `PROVIDER_DAILY_LIMITS=reader=...` |
 | `ENABLE_LOCAL_INDEX` | `true` | Índice local de fuentes |
 | `LOCAL_INDEX_MAX_CANDIDATES` | `25` | Fuentes del índice que se revisan por análisis |
@@ -589,16 +624,19 @@ Recomendaciones para producción:
   `MAX_CONCURRENT_ANALYSES`.
 - `GET /api/diagnostics/search` muestra qué proveedores responden, cuáles están en pausa y la cola.
 
-### Parámetros de detección (en `config.py`)
+### Parámetros de detección (variables de entorno)
 
 | Parámetro | Default | Efecto |
 |---|---|---|
-| `WINNOWING_K` | 30 | Tamaño del k-grama (menor = más sensible) |
-| `WINNOWING_W` | 75 | Ventana de selección de fingerprints (menor = más fingerprints) |
-| `SIMILARITY_THRESHOLD` | 0.15 | Umbral mínimo para considerar plagio |
-| `CHUNK_SIZE` | 500 | Tamaño de fragmento para búsqueda web |
-| `MAX_WORD_LIMIT` | 100000 | Límite máximo de palabras por análisis |
-| `MAX_UPLOAD_SIZE` | 50 MB | Tamaño máximo del archivo cargado |
+| `SHINGLE_SIZE` | 5 | Palabras por huella (semilla de la copia literal) |
+| `MIN_MATCH_WORDS` | 8 | Longitud mínima de un tramo copiado |
+| `MIN_MATCH_CONTENT_WORDS` | 4 | Palabras con contenido distintas que debe tener un tramo copiado |
+| `MATCH_GAP_WORDS` | 3 | Palabras cambiadas toleradas dentro de un tramo |
+| `PARAPHRASE_THRESHOLD` | 0.72 | Similitud mínima de una paráfrasis (0–1, más alto = más estricta) |
+| `SOURCE_FLAG_COVERAGE` | 1.0 | % del texto para marcar una fuente "con plagio" |
+| `EXCLUDE_BIBLIOGRAPHY` / `EXCLUDE_QUOTES` | `true` | No contar referencias ni citas entre comillas |
+
+Fijos en `config.py`: `MAX_WORD_LIMIT` (100 000 palabras) y `MAX_UPLOAD_SIZE` (50 MB).
 
 ---
 

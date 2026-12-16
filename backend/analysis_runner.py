@@ -225,7 +225,7 @@ def _set_db_status(analysis_id: str, **fields) -> None:
         logger.warning("could not update analysis status: %s", exc)
 
 
-def _load_for_run(analysis_id: str) -> tuple[str, int, str]:
+def _load_for_run(analysis_id: str) -> tuple[str, int, str, list[str]]:
     with SessionLocal() as db:
         analysis = db.get(Analysis, analysis_id)
         if not analysis:
@@ -233,6 +233,9 @@ def _load_for_run(analysis_id: str) -> tuple[str, int, str]:
         text = analysis.original_text
         word_count = analysis.word_count
         title = analysis.title or ""
+        # Opciones elegidas al enviar el documento (se guardan en stats hasta que hay resultados).
+        options = analysis.stats if isinstance(analysis.stats, dict) else {}
+        scan_sites = [s for s in options.get("scan_sites") or [] if isinstance(s, str)]
         # Reanudación tras un reinicio: se borran resultados parciales anteriores.
         db.query(Source).filter(Source.analysis_id == analysis_id).delete()
         db.query(Suggestion).filter(Suggestion.analysis_id == analysis_id).delete()
@@ -240,7 +243,7 @@ def _load_for_run(analysis_id: str) -> tuple[str, int, str]:
         analysis.progress = 0
         analysis.error = None
         db.commit()
-    return text, word_count, title
+    return text, word_count, title, scan_sites
 
 
 def _save_results(analysis_id: str, sources: list[dict], suggestions: list[dict], stats: dict) -> None:
@@ -379,7 +382,7 @@ async def _execute(analysis_id: str, state: dict) -> None:
             await progress(pct, f"{message} (lleva {int(time.monotonic() - started)} s)")
 
     try:
-        text, word_count, title = await traffic.run_in("db", _load_for_run, analysis_id)
+        text, word_count, title, scan_sites = await traffic.run_in("db", _load_for_run, analysis_id)
 
         await progress(3, "Analizando legibilidad del texto...", {"stage": "readability", "log": "Legibilidad del texto"})
         readability = await step(3, "Analizando legibilidad del texto...", analyze_readability, text)
@@ -387,7 +390,7 @@ async def _execute(analysis_id: str, state: dict) -> None:
         await progress(6, "Detectando texto generado por IA...", {"stage": "ai", "log": "Detección de IA"})
         ai_detection = await step(6, "Detectando texto generado por IA...", detect_ai_text, text)
 
-        report = await run_plagiarism_check(text, progress=progress, analysis_id=analysis_id)
+        report = await run_plagiarism_check(text, progress=progress, analysis_id=analysis_id, scan_sites=scan_sites)
 
         await progress(75, "Generando sugerencias de mejora...", {"stage": "suggestions", "log": "Sugerencias de mejora"})
         suggestions = await step(75, "Generando sugerencias de mejora...", get_improvement_suggestions, text)

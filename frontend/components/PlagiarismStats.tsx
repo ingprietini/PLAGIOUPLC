@@ -24,6 +24,32 @@ const TYPE_COLORS: Record<string, string> = {
   gobierno: "bg-slate-500",
 }
 
+const CHECKED_NAMES: Record<string, string> = {
+  web: "páginas web",
+  academico: "publicaciones académicas",
+  wikipedia: "artículos de Wikipedia",
+  repositorio: "documentos previos",
+  tienda: "tiendas en línea",
+  tareas: "sitios de tareas",
+  foro: "foros, blogs y redes",
+  educativo: "sitios educativos",
+  noticias: "noticias",
+  gobierno: "sitios de gobierno",
+}
+
+const SCAN_METHODS: Record<string, string> = {
+  wordpress: "buscador de WordPress",
+  blogger: "buscador de Blogger",
+  sitemap: "mapa del sitio",
+  enlaces: "enlaces internos",
+}
+
+const SCAN_REASONS: Record<string, string> = {
+  usuario: "indicado por ti",
+  coincidencias: "tenía coincidencias",
+  frecuente: "aparece a menudo en los resultados",
+}
+
 const SEARCH_NAMES: Record<string, string> = {
   serper: "google (serper)",
   brave_api: "brave api",
@@ -70,6 +96,8 @@ export const PlagiarismStats = memo(function PlagiarismStats({
   const apisOk = health
     ? Object.entries(health.apis).filter(([, s]) => s.ok > 0).map(([name]) => SEARCH_NAMES[name] ?? name)
     : []
+  const checked = Object.entries(stats.checked_by_type ?? {})
+  const scan = stats.web_scan
 
   return (
     <div className="space-y-4">
@@ -175,6 +203,48 @@ export const PlagiarismStats = memo(function PlagiarismStats({
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {(checked.length > 0 || (scan && (scan.cited_links > 0 || scan.sites.length > 0))) && (
+              <div>
+                <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">Qué se revisó</p>
+                {checked.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {checked.map(([type, n]) => (
+                      <span
+                        key={type}
+                        className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2 py-0.5 text-[11px] text-gray-700"
+                      >
+                        <span className={`h-2 w-2 rounded-full ${TYPE_COLORS[type] ?? "bg-gray-400"}`} />
+                        {n} {CHECKED_NAMES[type] ?? type}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {scan && scan.cited_links > 0 && (
+                  <p className="mt-2 text-xs text-gray-600">
+                    Enlaces citados en tu documento: <b>{scan.cited_checked}</b> de {scan.cited_links} comparados
+                    {scan.cited_matched > 0 && `, ${scan.cited_matched} con coincidencias`}.
+                  </p>
+                )}
+                {scan && scan.sites.length > 0 && (
+                  <ul className="mt-2 space-y-1 text-xs text-gray-600">
+                    {scan.sites.map((s) => (
+                      <li key={s.site}>
+                        Sitio escaneado <span className="font-medium text-gray-800">{s.site}</span>
+                        {` (${SCAN_REASONS[s.reason ?? (s.by_user ? "usuario" : "coincidencias")]})`}:{" "}
+                        {s.pages_found > 0
+                          ? `${s.pages_checked} páginas relacionadas comparadas` +
+                            (s.pages_matched > 0 ? `, ${s.pages_matched} con coincidencias` : "") +
+                            (s.methods.length > 0
+                              ? ` (vía ${s.methods.map((m) => SCAN_METHODS[m] ?? m).join(", ")})`
+                              : "")
+                          : s.note || "sin páginas relacionadas"}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
 

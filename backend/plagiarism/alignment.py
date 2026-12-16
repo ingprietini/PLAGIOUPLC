@@ -6,19 +6,30 @@ tamaño de ambos textos) y cambiaban según qué otras fuentes aparecieran.
 
 Ahora, para cada fuente se calcula qué palabras del documento proceden de ella:
 
-1. Coincidencia literal: huellas de N palabras normalizadas (sin tildes ni
-   mayúsculas). Se ignoran huellas formadas solo por palabras vacías.
-2. Tramos: las coincidencias se unen tolerando unas pocas palabras cambiadas
-   (copia con retoques) y se descartan tramos más cortos que MIN_MATCH_WORDS.
-3. Paráfrasis: oraciones no copiadas literalmente se comparan con las de la
+1. Coincidencia literal: las huellas de N palabras normalizadas (sin tildes ni
+   mayúsculas) que comparten documento y fuente sirven de semilla, y cada semilla se
+   extiende palabra por palabra mientras ambos textos sigan iguales. Se ignoran las
+   huellas formadas solo por palabras vacías.
+2. Tramos con retoques: tramos exactos que aparecen en el MISMO orden y a la misma
+   distancia en el documento y en la fuente, separados por pocas palabras cambiadas
+   (MATCH_GAP_WORDS), se unen. Antes se unían huellas halladas en cualquier parte de la
+   fuente, y una frase hecha repetida ("de la base de datos" en dos celdas de una tabla)
+   parecía una copia de 13 palabras. Un tramo vale si mide al menos MIN_MATCH_WORDS
+   palabras y tiene MIN_MATCH_CONTENT_WORDS palabras con contenido distintas.
+3. No son copia: entradas bibliográficas (en el documento o en la lista de referencias
+   de la fuente) ni títulos de obras citados (tramos cortos en Mayúsculas Iniciales).
+4. Paráfrasis: oraciones no copiadas literalmente se comparan con las de la
    fuente mediante TF-IDF de n-gramas de caracteres (insensible al orden de las
    palabras), ajustado SOLO con ese par documento-fuente. Se acepta si:
    a) la similitud supera PARAPHRASE_THRESHOLD y comparten la mitad de las
       palabras con contenido, o
    b) la similitud es algo menor pero comparten ≥60% de raíces (Jaccard) y al
       menos 6: oraciones reordenadas con algún sinónimo.
-4. Citas: tramos literales que están entre comillas se reportan como "cita" y
+5. Citas: tramos literales que están entre comillas se reportan como "cita" y
    no suman a la similitud global (EXCLUDE_QUOTES).
+
+Cada coincidencia literal guarda el fragmento del documento y el de la fuente que
+coinciden de verdad, con la posición del tramo para resaltarlo.
 
 El resultado es determinista: mismo documento + misma fuente => mismo valor.
 """
@@ -29,16 +40,32 @@ import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from config import EXCLUDE_QUOTES, MATCH_GAP_WORDS, MIN_MATCH_WORDS, PARAPHRASE_THRESHOLD, SHINGLE_SIZE
+from config import (
+    EXCLUDE_QUOTES,
+    MATCH_GAP_WORDS,
+    MIN_MATCH_CONTENT_WORDS,
+    MIN_MATCH_WORDS,
+    PARAPHRASE_THRESHOLD,
+    SHINGLE_SIZE,
+)
 from plagiarism.text_utils import (
     Sentence,
     Tokens,
+    bibliography_start,
     content_stem,
     is_content_word,
     quoted_token_ranges,
+    reference_spans,
     split_sentences,
     tokenize,
+    tokens_in_spans,
 )
+
+# Una huella repetida más veces que esto (en la fuente o en el documento) no sirve de semilla:
+# son encabezados, tablas o fórmulas que no indican de qué parte se copió.
+_MAX_GRAM_REPEATS = 25
+# Tramos de hasta este largo escritos casi todo en Mayúsculas Iniciales: títulos de obras citadas.
+_TITLE_MAX_WORDS = 20
 
 
 @dataclass
@@ -50,6 +77,8 @@ class PreparedDocument:
     sentence_texts: list[str]
     sentence_stems: list[frozenset[str]]
     quoted: frozenset[int] = frozenset()
+    # Tokens de entradas bibliográficas: no se buscan ni cuentan como copia.
+    references: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -66,6 +95,17 @@ class SourceMatch:
     @property
     def covered_words(self) -> set[int]:
         return self.exact_words | self.paraphrase_words
+
+
+@dataclass(frozen=True)
+class _Run:
+    """Tramo copiado: [doc_a, doc_b) del documento equivale a [src_a, src_b) de la fuente."""
+
+    doc_a: int
+    doc_b: int
+    src_a: int
+    src_b: int
+    matched: int  # palabras idénticas (sin las cambiadas entre tramos exactos)
 
 
 def _informative(gram: tuple[str, ...]) -> bool:
@@ -94,74 +134,173 @@ def prepare_document(text: str) -> PreparedDocument:
     if EXCLUDE_QUOTES:
         for a, b in quoted_token_ranges(text, tokens):
             quoted.update(range(a, b))
-    return PreparedDocument(text, tokens, sentences, positions, sentence_texts, sentence_stems, frozenset(quoted))
+    references = frozenset(tokens_in_spans(tokens, reference_spans(text)))
+    return PreparedDocument(text, tokens, sentences, positions, sentence_texts, sentence_stems,
+                            frozenset(quoted), references)
 
 
-def _runs(indices: set[int], gap: int) -> list[tuple[int, int]]:
-    """Agrupa índices en tramos [inicio, fin) permitiendo huecos de hasta `gap` palabras."""
-    if not indices:
+# --------------------------------------------------------------------------- copia literal
+
+def _exact_pieces(doc: PreparedDocument, src_tokens: Tokens) -> list[tuple[int, int, int]]:
+    """Tramos exactos máximos (inicio_doc, inicio_fuente, largo) que contienen una huella común."""
+    n = SHINGLE_SIZE
+    src_index: dict[tuple[str, ...], list[int]] = {}
+    for i, gram in _shingles(src_tokens.words, n):
+        positions = src_index.setdefault(gram, [])
+        if len(positions) <= _MAX_GRAM_REPEATS:
+            positions.append(i)
+
+    seeds: list[tuple[int, int]] = []
+    for gram, doc_positions in doc.shingle_positions.items():
+        src_positions = src_index.get(gram)
+        if not src_positions or len(src_positions) > _MAX_GRAM_REPEATS or len(doc_positions) > _MAX_GRAM_REPEATS:
+            continue
+        seeds.extend((p, s) for p in doc_positions for s in src_positions)
+    seeds.sort()
+
+    doc_words, src_words = doc.tokens.words, src_tokens.words
+    diagonal_end: dict[int, int] = {}  # desplazamiento fuente-documento -> fin del último tramo
+    pieces: list[tuple[int, int, int]] = []
+    for p, s in seeds:
+        diagonal = s - p
+        if diagonal_end.get(diagonal, -1) > p:
+            continue  # la semilla está dentro de un tramo ya extendido
+        a, b = p, s
+        while a > 0 and b > 0 and doc_words[a - 1] == src_words[b - 1]:
+            a -= 1
+            b -= 1
+        e, f = p + n, s + n
+        while e < len(doc_words) and f < len(src_words) and doc_words[e] == src_words[f]:
+            e += 1
+            f += 1
+        diagonal_end[diagonal] = e
+        pieces.append((a, b, e - a))
+    return pieces
+
+
+def _chain(pieces: list[tuple[int, int, int]], gap: int) -> list[_Run]:
+    """Une tramos exactos consecutivos en ambos textos (copia con algunas palabras cambiadas).
+
+    Programación dinámica: cada tramo puede seguir a otro que termina como mucho `gap`
+    palabras antes en el documento Y en la fuente. Se extraen primero las cadenas más largas.
+    """
+    if not pieces:
         return []
-    ordered = sorted(indices)
-    runs: list[tuple[int, int]] = []
-    start = prev = ordered[0]
-    for idx in ordered[1:]:
-        if idx - prev - 1 > gap:
-            runs.append((start, prev + 1))
-            start = idx
-        prev = idx
-    runs.append((start, prev + 1))
+    pieces = sorted(pieces)
+    best = [length for _, _, length in pieces]
+    prev = [-1] * len(pieces)
+    by_end: dict[int, list[int]] = {}
+    for i, (p, s, length) in enumerate(pieces):
+        for doc_gap in range(gap + 1):
+            for j in by_end.get(p - doc_gap, ()):
+                pj, sj, lj = pieces[j]
+                if 0 <= s - (sj + lj) <= gap and best[j] + length > best[i]:
+                    best[i], prev[i] = best[j] + length, j
+        by_end.setdefault(p + length, []).append(i)
+
+    used = [False] * len(pieces)
+    runs: list[_Run] = []
+    for i in sorted(range(len(pieces)), key=lambda k: (-best[k], pieces[k])):
+        if used[i]:
+            continue
+        chain: list[int] = []
+        j = i
+        while j != -1 and not used[j]:
+            chain.append(j)
+            used[j] = True
+            j = prev[j]
+        chain.reverse()
+        first, last = pieces[chain[0]], pieces[chain[-1]]
+        runs.append(_Run(first[0], last[0] + last[2], first[1], last[1] + last[2],
+                         sum(pieces[k][2] for k in chain)))
     return runs
 
 
-def _exact_matches(doc: PreparedDocument, src_tokens: Tokens) -> tuple[list[tuple[int, int]], dict[int, int]]:
-    """Tramos del documento copiados de la fuente y, para cada tramo, una posición en la fuente."""
-    n = SHINGLE_SIZE
-    src_positions: dict[tuple[str, ...], int] = {}
-    for i, gram in _shingles(src_tokens.words, n):
-        src_positions.setdefault(gram, i)
-
-    covered: set[int] = set()
-    anchor: dict[int, int] = {}
-    for gram, doc_positions in doc.shingle_positions.items():
-        src_pos = src_positions.get(gram)
-        if src_pos is None:
+def _exact_runs(doc: PreparedDocument, src_tokens: Tokens) -> list[_Run]:
+    """Tramos copiados válidos, sin solaparse en el documento, en orden de aparición."""
+    words = doc.tokens.words
+    valid = [
+        r for r in _chain(_exact_pieces(doc, src_tokens), MATCH_GAP_WORDS)
+        if r.doc_b - r.doc_a >= MIN_MATCH_WORDS
+        and len({w for w in words[r.doc_a:r.doc_b] if is_content_word(w)}) >= MIN_MATCH_CONTENT_WORDS
+    ]
+    taken: set[int] = set()
+    accepted: list[_Run] = []
+    # Un mismo pasaje del documento puede coincidir con dos lugares de la fuente: vale el más largo.
+    for r in sorted(valid, key=lambda r: (-r.matched, r.doc_a, r.src_a)):
+        span = range(r.doc_a, r.doc_b)
+        if sum(1 for t in span if t in taken) > 0.5 * len(span):
             continue
-        for p in doc_positions:
-            covered.update(range(p, p + n))
-            anchor.setdefault(p, src_pos)
+        taken.update(span)
+        accepted.append(r)
+    return sorted(accepted, key=lambda r: (r.doc_a, r.src_a))
 
-    runs = [(a, b) for a, b in _runs(covered, MATCH_GAP_WORDS) if b - a >= MIN_MATCH_WORDS]
-    run_anchor: dict[int, int] = {}
-    for a, b in runs:
-        for p in range(a, b):
-            if p in anchor:
-                run_anchor[a] = anchor[p] - (p - a)
-                break
-    return runs, run_anchor
+
+def _title_like(doc: PreparedDocument, a: int, b: int) -> bool:
+    """Tramo corto escrito casi todo en Mayúsculas Iniciales: el título de una obra citada."""
+    if b - a > _TITLE_MAX_WORDS:
+        return False
+    content = capitalized = 0
+    for t in range(a, b):
+        if not is_content_word(doc.tokens.words[t]):
+            continue
+        content += 1
+        if doc.text[doc.tokens.spans[t][0]].isupper():
+            capitalized += 1
+    return content >= 3 and capitalized >= 0.8 * content
+
+
+def _source_references(src_text: str, src_tokens: Tokens) -> set[int]:
+    """Tokens de la fuente que pertenecen a su lista de referencias o a entradas bibliográficas."""
+    spans = reference_spans(src_text)
+    start = bibliography_start(src_text)
+    if start is not None:
+        spans.append((start, len(src_text)))
+    return tokens_in_spans(src_tokens, spans)
+
+
+# --------------------------------------------------------------------------- paráfrasis
+
+def _mostly_names(doc: PreparedDocument, a: int, b: int) -> bool:
+    """La mitad o más de las palabras con contenido empiezan con mayúscula: nombres propios y
+    títulos de obras (una oración que cita un artículo por su título no es una paráfrasis)."""
+    content = capitalized = 0
+    for t in range(a, b):
+        if is_content_word(doc.tokens.words[t]):
+            content += 1
+            capitalized += doc.text[doc.tokens.spans[t][0]].isupper()
+    return content > 0 and capitalized >= 0.5 * content
 
 
 def _paraphrase_matches(
     doc: PreparedDocument,
     src_text: str,
     src_tokens: Tokens,
-    exact_words: set[int],
+    skip_words: set[int],
+    src_references,
 ) -> list[tuple[int, int, int, float]]:
-    """(oración_doc, inicio_tok_fuente, fin_tok_fuente, similitud) para oraciones parafraseadas."""
+    """(oración_doc, inicio_tok_fuente, fin_tok_fuente, similitud) para oraciones parafraseadas.
+
+    skip_words: palabras ya explicadas (copia literal, cita o referencia bibliográfica).
+    src_references(): tokens de la lista de referencias de la fuente (no se comparan).
+    """
     candidates: list[int] = []
     for idx, s in enumerate(doc.sentences):
         length = s.end_token - s.start_token
         if length < 8 or len(doc.sentence_stems[idx]) < 4:
             continue
-        already = sum(1 for p in range(s.start_token, s.end_token) if p in exact_words)
-        if already / length >= 0.5:
+        already = sum(1 for p in range(s.start_token, s.end_token) if p in skip_words)
+        if already / length >= 0.5 or _mostly_names(doc, s.start_token, s.end_token):
             continue
         candidates.append(idx)
     if not candidates:
         return []
 
+    refs = src_references()
     src_sentences = [
         s for s in split_sentences(src_text, src_tokens)
         if s.end_token - s.start_token >= 6
+        and sum(1 for t in range(s.start_token, s.end_token) if t in refs) < 0.5 * (s.end_token - s.start_token)
     ]
     if not src_sentences:
         return []
@@ -206,37 +345,53 @@ def _paraphrase_matches(
     return found
 
 
+# --------------------------------------------------------------------------- comparación
+
 def compare(doc: PreparedDocument, url: str, title: str, src_text: str, max_segments: int = 8) -> SourceMatch:
     src_tokens = tokenize(src_text)
     match = SourceMatch(url=url, title=title, source_word_count=len(src_tokens))
     if len(src_tokens) < SHINGLE_SIZE or not doc.tokens.words:
         return match
 
-    runs, run_anchor = _exact_matches(doc, src_tokens)
-    segments: list[tuple[int, dict]] = []
-    for a, b in runs:
-        run_words = set(range(a, b))
+    segments: list[tuple[float, dict]] = []
+    cached_refs: list[set[int]] = []
+
+    def src_references() -> set[int]:
+        if not cached_refs:
+            cached_refs.append(_source_references(src_text, src_tokens))
+        return cached_refs[0]
+
+    for run in _exact_runs(doc, src_tokens):
+        run_words = set(range(run.doc_a, run.doc_b))
+        if len(run_words & doc.references) >= 0.5 * len(run_words) or _title_like(doc, run.doc_a, run.doc_b):
+            continue  # referencia bibliográfica o título de una obra: es citar, no copiar
+        src_refs = src_references()
+        if src_refs and sum(1 for t in range(run.src_a, run.src_b) if t in src_refs) >= 0.5 * (run.src_b - run.src_a):
+            continue  # coincide con la lista de referencias de la fuente: ambos citan la misma obra
         is_quote = bool(doc.quoted) and len(run_words & doc.quoted) >= 0.8 * len(run_words)
         if is_quote:
             match.quoted_words.update(run_words)
         else:
             match.exact_words.update(run_words)
-            match.longest_run = max(match.longest_run, b - a)
-        src_start = max(0, run_anchor.get(a, 0))
-        src_end = min(len(src_tokens), src_start + (b - a))
-        segments.append(((b - a) * (0.3 if is_quote else 1.0), {
+            match.longest_run = max(match.longest_run, run.doc_b - run.doc_a)
+        text_excerpt, text_a, text_b = doc.tokens.excerpt_marked(doc.text, run.doc_a, run.doc_b)
+        source_excerpt, src_a, src_b = src_tokens.excerpt_marked(src_text, run.src_a, run.src_b)
+        segments.append(((run.doc_b - run.doc_a) * (0.3 if is_quote else 1.0), {
             "match_type": "quote" if is_quote else "exact",
-            "matched_words": b - a,
-            "matched_phrase": doc.tokens.excerpt(doc.text, a, min(b, a + 14), max_chars=160),
-            "text_excerpt": doc.tokens.excerpt(doc.text, a, b, context=6),
-            "source_excerpt": src_tokens.excerpt(src_text, src_start, src_end, context=6),
-            "text_pos_start": doc.tokens.spans[a][0],
-            "text_pos_end": doc.tokens.spans[b - 1][1],
+            "matched_words": run.doc_b - run.doc_a,
+            "matched_phrase": doc.tokens.excerpt(doc.text, run.doc_a, min(run.doc_b, run.doc_a + 14), max_chars=160),
+            "text_excerpt": text_excerpt,
+            "text_mark": [text_a, text_b],
+            "source_excerpt": source_excerpt,
+            "source_mark": [src_a, src_b],
+            "text_pos_start": doc.tokens.spans[run.doc_a][0],
+            "text_pos_end": doc.tokens.spans[run.doc_b - 1][1],
         }))
 
-    for doc_idx, s_start, s_end, score in _paraphrase_matches(doc, src_text, src_tokens, match.exact_words | match.quoted_words):
+    skip = match.exact_words | match.quoted_words | doc.references
+    for doc_idx, s_start, s_end, score in _paraphrase_matches(doc, src_text, src_tokens, skip, src_references):
         s = doc.sentences[doc_idx]
-        words = set(range(s.start_token, s.end_token)) - match.exact_words - match.quoted_words
+        words = set(range(s.start_token, s.end_token)) - match.exact_words - match.quoted_words - doc.references
         if len(words) < 4:
             continue
         match.paraphrase_words.update(words)
